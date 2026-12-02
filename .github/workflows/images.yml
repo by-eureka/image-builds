@@ -12,15 +12,16 @@ on:
         description: Version tag, Engine environment, or all
         default: all
         required: true
-      publish:
-        description: Publish verified images to Docker Hub
-        type: boolean
-        default: false
+      operation:
+        description: Discover inputs, verify native proofs, or publish a verified release
+        type: choice
+        options: [verify, plan, publish]
+        default: verify
 permissions:
   contents: read
   actions: read
 concurrency:
-  group: ${{ ((github.event_name == 'schedule' && vars.DAILY_PUBLISH != 'false') || inputs.publish) && 'image-release' || format('image-verify-{0}-{1}', inputs.family, inputs.selection) }}
+  group: ${{ ((github.event_name == 'schedule' && vars.DAILY_PUBLISH != 'false') || inputs.operation == 'publish') && 'image-release' || format('image-verify-{0}-{1}', inputs.family, inputs.selection) }}
   cancel-in-progress: false
 jobs:
   plan:
@@ -36,8 +37,8 @@ jobs:
           persist-credentials: false
       - id: mode
         env:
-          REQUESTED: ${{ inputs.publish || (github.event_name == 'schedule' && vars.DAILY_PUBLISH != 'false') }}
-          REQUIRED: ${{ inputs.publish == true }}
+          REQUESTED: ${{ inputs.operation == 'publish' || (github.event_name == 'schedule' && vars.DAILY_PUBLISH != 'false') }}
+          REQUIRED: ${{ inputs.operation == 'publish' }}
           HUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
         run: |
           publish=false
@@ -66,7 +67,7 @@ jobs:
           echo "matrix=$(cat "$RUNNER_TEMP/matrix.json")" >> "$GITHUB_OUTPUT"
   version:
     name: ${{ matrix.spec.family }} / ${{ matrix.spec.name }}
-    if: needs.plan.outputs.pending == 'true' && (github.event_name != 'schedule' || needs.plan.outputs.publish == 'true')
+    if: inputs.operation != 'plan' && needs.plan.outputs.pending == 'true' && (github.event_name != 'schedule' || needs.plan.outputs.publish == 'true')
     needs: plan
     strategy:
       fail-fast: false

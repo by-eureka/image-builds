@@ -33,7 +33,7 @@ To test a published tag on a real Mac with Docker Desktop running, execute `scri
 
 ## CI and promotion
 
-Push and pull-request checks exercise the release tooling on Intel and ARM Linux and macOS. First validate a full build from **Actions → Daily proof images → Run workflow**. Select `beam` or `engine`, a single version or environment, and leave publication disabled. The build must run the native proof interface and reject an invalid proof offline.
+Push and pull-request checks exercise the release tooling on Intel and ARM Linux and macOS. First validate a full build from **Actions → Daily proof images → Run workflow**. Select `beam` or `engine`, a single version or environment, and choose `verify`. Choose `plan` for an inexpensive inventory or `publish` to register a two-platform release. The build must run the native proof interface and reject an invalid proof offline.
 
 Publishing runs on `main` and requires the expiring Docker Hub **Read & Write** secret `DOCKERHUB_TOKEN`. A Docker personal token covers all repositories its owner can write. Rotate it in Docker and replace the GitHub secret before expiry. Each family checks Docker Hub repository visibility before its first push. Only the designated Docker Hub repositories can receive these builds.
 
