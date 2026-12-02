@@ -20,7 +20,17 @@ def api(path):
 
 def successful_run(workflow, branch, commit):
     runs = api(f'{UPSTREAM}/actions/workflows/{workflow}/runs?branch={branch}&head_sha={commit}&event=push&per_page=100')
-    return next((r for r in runs['workflow_runs'] if r['head_sha'] == commit and r['conclusion'] == 'success'), None)
+    current = next((r for r in runs['workflow_runs'] if r['head_sha'] == commit and r['conclusion'] == 'success'), None)
+    if current:
+        return current
+    # A newer unqualified head should leave users on the last successful build
+    # still reachable from the default branch, including after a force push.
+    past = api(f'{UPSTREAM}/actions/workflows/{workflow}/runs?branch={branch}&event=push&status=success&per_page=20')
+    for run in past['workflow_runs']:
+        status = api(f'{UPSTREAM}/compare/{run["head_sha"]}...{commit}')['status']
+        if status in ('ahead', 'identical'):
+            return run
+    return None
 
 
 def sdk_assets(release):
@@ -49,6 +59,7 @@ def matrix():
     run = successful_run('ci.yml', branch, commit)
     if not run:
         raise RuntimeError(f'Upstream CI has not passed for {branch}@{commit}')
+    commit = run['head_sha']
     jobs = api(f'{UPSTREAM}/actions/runs/{run["id"]}/jobs?per_page=100')
     if jobs['total_count'] > len(jobs['jobs']):
         raise RuntimeError('Upstream job matrix exceeds one page')

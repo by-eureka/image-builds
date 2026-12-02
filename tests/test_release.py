@@ -1,6 +1,7 @@
 import sys
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'scripts'))
 from plan import upstream
@@ -16,6 +17,13 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual(found['amd64']['url'],'linux')
         with self.assertRaises(ValueError):
             upstream.sdk_assets({'assets':assets[:1],'tag_name':'v4'})
+
+    def test_pending_head_uses_a_qualified_ancestor(self):
+        old, qualified = {'head_sha':'old'}, {'head_sha':'qualified'}
+        responses = [{'workflow_runs':[]}, {'workflow_runs':[old,qualified]},
+                     {'status':'diverged'}, {'status':'ahead'}]
+        with patch.object(upstream,'api',side_effect=responses):
+            self.assertEqual(upstream.successful_run('ci.yml','main','head'), qualified)
 
     def test_manifest_verification(self):
         layer = {'platform':{'os':'linux','architecture':'arm64'},'digest':'a'}

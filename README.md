@@ -27,7 +27,7 @@ To test a published tag on a real Mac with Docker Desktop running, execute `scri
 
 ## Release inputs
 
-* **Beam** reads the upstream default branch, selects its successful Linux toolchain jobs, verifies the nightly selection from the corresponding qualification artifact, and pins the compiler, Beam and available Mathlib sources. Both Linux SDK archives must have an upstream SHA-256.
+* **Beam** reads the upstream default branch, selects successful Linux toolchain jobs from the latest qualified commit on that branch, verifies the nightly selection from the corresponding qualification artifact, and pins the compiler, Beam and available Mathlib sources. Both Linux SDK archives must have an upstream SHA-256.
 * **Engine** reads the checked-in environment catalog and vendored worker at the revision in `engine/SOURCE_COMMIT`. Its source is private. Updating the worker is an explicit source change. Refresh the `lean/` tree and catalog from a reviewed Engine commit and inspect upstream `docker/` changes alongside the platform adaptations here.
 * Each version's build key includes the resolved inputs, SDK digests, recipe and proof checks. The dependency workspace and Beam binaries build in separate stages so a Beam-only update can reuse compiler and Mathlib layers. Published builds carry inline cache metadata, BuildKit provenance and an SBOM. The version tag and both tested platform manifests share blobs in the registry.
 
