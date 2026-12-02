@@ -1,0 +1,14 @@
+# The Lean side of Eureka Engine: metaprograms that implement the tools.
+# It depends only on Lean core; Mathlib (or another library) is loaded at run time
+# through LEAN_PATH, so the same source builds against every supported toolchain.
+name = "EurekaEngine"
+version = "0.1.0"
+defaultTargets = ["engine-worker"]
+
+[[lean_lib]]
+name = "EurekaEngine"
+
+[[lean_exe]]
+name = "engine-worker"
+root = "Main"
+supportInterpreter = true

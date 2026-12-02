@@ -1,0 +1,1151 @@
+{
+ "_comment": "Every environment the engine can serve. The public fields (name, lean_toolchain, repo_url, revision, subdir, imports, description) are what GET /v1/environments returns and mirror AXLE's catalog. `mathlib_rev` is the Mathlib git revision for plain Lean+Mathlib environments; library environments build the repository at `revision` instead. `image` is the Docker tag docker/build-env.sh produces. `warm` is the default number of warm workers the gateway keeps for that environment; 0 means it is served only when an image exists and a request arrives.",
+ "environments": [
+  {
+   "name": "lean-4.35.0",
+   "lean_toolchain": "leanprover/lean4:v4.35.0",
+   "repo_url": null,
+   "revision": null,
+   "subdir": null,
+   "imports": "import Mathlib",
+   "description": "Lean 4.35.0 with Mathlib",
+   "mathlib_rev": "v4.35.0",
+   "image": "eureka-engine/lean-4.35.0",
+   "warm": 2,
+   "lean_version": "4.35.0",
+   "mathlib": {
+    "rev": "56a005855ea17e0b0958f73ec801ae140b0a1679",
+    "input_rev": "v4.35.0"
+   },
+   "dependencies": [
+    {
+     "name": "mathlib",
+     "rev": "56a005855ea1",
+     "input_rev": "v4.35.0"
+    },
+    {
+     "name": "plausible",
+     "rev": "dfa4f38190d0",
+     "input_rev": "main"
+    },
+    {
+     "name": "LeanSearchClient",
+     "rev": "d6b4c7be5be7",
+     "input_rev": "main"
+    },
+    {
+     "name": "importGraph",
+     "rev": "a41f0e9a4dea",
+     "input_rev": "main"
+    },
+    {
+     "name": "proofwidgets",
+     "rev": "df72b022e558",
+     "input_rev": "main"
+    },
+    {
+     "name": "aesop",
+     "rev": "4a174c490d87",
+     "input_rev": "master"
+    },
+    {
+     "name": "Qq",
+     "rev": "dce0ad79c486",
+     "input_rev": "master"
+    },
+    {
+     "name": "batteries",
+     "rev": "66e469188fe0",
+     "input_rev": "main"
+    },
+    {
+     "name": "Cli",
+     "rev": "c24fe6078c63",
+     "input_rev": "v4.35.0"
+    }
+   ]
+  },
+  {
+   "name": "lean-4.34.1",
+   "lean_toolchain": "leanprover/lean4:v4.34.1",
+   "repo_url": null,
+   "revision": null,
+   "subdir": null,
+   "imports": "import Mathlib",
+   "description": "Lean 4.34.1 with Mathlib",
+   "mathlib_rev": "v4.34.1",
+   "image": "eureka-engine/lean-4.34.1",
+   "warm": 1,
+   "lean_version": "4.34.1",
+   "mathlib": {
+    "rev": "d13f23b723b8a846827a245b89c10fc7d3f11612",
+    "input_rev": "v4.34.1"
+   },
+   "dependencies": [
+    {
+     "name": "mathlib",
+     "rev": "d13f23b723b8",
+     "input_rev": "v4.34.1"
+    },
+    {
+     "name": "plausible",
+     "rev": "118aa17ee846",
+     "input_rev": "main"
+    },
+    {
+     "name": "LeanSearchClient",
+     "rev": "ddf04cf3949f",
+     "input_rev": "main"
+    },
+    {
+     "name": "importGraph",
+     "rev": "e928b7254487",
+     "input_rev": "main"
+    },
+    {
+     "name": "proofwidgets",
+     "rev": "106ff4fafc74",
+     "input_rev": "main"
+    },
+    {
+     "name": "aesop",
+     "rev": "355695d523e4",
+     "input_rev": "master"
+    },
+    {
+     "name": "Qq",
+     "rev": "6a489d9af5d0",
+     "input_rev": "master"
+    },
+    {
+     "name": "batteries",
+     "rev": "f2effa3d803f",
+     "input_rev": "main"
+    },
+    {
+     "name": "Cli",
+     "rev": "e92c9f15fdfa",
+     "input_rev": "v4.34.0"
+    }
+   ]
+  },
+  {
+   "name": "lean-4.33.1",
+   "lean_toolchain": "leanprover/lean4:v4.33.1",
+   "repo_url": null,
+   "revision": null,
+   "subdir": null,
+   "imports": "import Mathlib",
+   "description": "Lean 4.33.1 with Mathlib",
+   "mathlib_rev": "v4.33.1",
+   "image": "eureka-engine/lean-4.33.1",
+   "warm": 1
+  },
+  {
+   "name": "lean-4.33.0",
+   "lean_toolchain": "leanprover/lean4:v4.33.0",
+   "repo_url": null,
+   "revision": null,
+   "subdir": null,
+   "imports": "import Mathlib",
+   "description": "Lean 4.33.0 with Mathlib (the Eureka harness toolchain)",
+   "mathlib_rev": "db584cd6d46c92f209a44c0f1c829460d327499d",
+   "image": "eureka-engine/lean-4.33.0",
+   "warm": 2,
+   "lean_version": "4.33.0",
+   "mathlib": {
+    "rev": "db584cd6d46c92f209a44c0f1c829460d327499d",
+    "input_rev": "db584cd6d46c92f209a44c0f1c829460d327499d"
+   },
+   "dependencies": [
+    {
+     "name": "mathlib",
+     "rev": "db584cd6d46c",
+     "input_rev": "db584cd6d46c92f209a44c0f1c829460d327499d"
+    },
+    {
+     "name": "plausible",
+     "rev": "b7eb3304aeae",
+     "input_rev": "main"
+    },
+    {
+     "name": "LeanSearchClient",
+     "rev": "5f4d51b81cbd",
+     "input_rev": "main"
+    },
+    {
+     "name": "importGraph",
+     "rev": "16f02aa76428",
+     "input_rev": "main"
+    },
+    {
+     "name": "proofwidgets",
+     "rev": "4be2e3d5087e",
+     "input_rev": "main"
+    },
+    {
+     "name": "aesop",
+     "rev": "3448c0bcc5ce",
+     "input_rev": "master"
+    },
+    {
+     "name": "Qq",
+     "rev": "92c15be17b7c",
+     "input_rev": "master"
+    },
+    {
+     "name": "batteries",
+     "rev": "4488d40d070b",
+     "input_rev": "main"
+    },
+    {
+     "name": "Cli",
+     "rev": "6130a47896ce",
+     "input_rev": "v4.33.0"
+    }
+   ]
+  },
+  {
+   "name": "lean-4.32.2",
+   "lean_toolchain": "leanprover/lean4:v4.32.2",
+   "repo_url": null,
+   "revision": null,
+   "subdir": null,
+   "imports": "import Mathlib",
+   "description": "Lean 4.32.2 with Mathlib",
+   "mathlib_rev": "v4.32.2",
+   "image": "eureka-engine/lean-4.32.2",
+   "warm": 1
+  },
+  {
+   "name": "lean-4.31.0",
+   "lean_toolchain": "leanprover/lean4:v4.31.0",
+   "repo_url": null,
+   "revision": null,
+   "subdir": null,
+   "imports": "import Mathlib",
+   "description": "Lean 4.31.0 with Mathlib",
+   "mathlib_rev": "v4.31.0",
+   "image": "eureka-engine/lean-4.31.0",
+   "warm": 1
+  },
+  {
+   "name": "lean-4.30.0",
+   "lean_toolchain": "leanprover/lean4:v4.30.0",
+   "repo_url": null,
+   "revision": null,
+   "subdir": null,
+   "imports": "import Mathlib",
+   "description": "Lean 4.30.0 with Mathlib",
+   "mathlib_rev": "v4.30.0",
+   "image": "eureka-engine/lean-4.30.0",
+   "warm": 1
+  },
+  {
+   "name": "lean-4.29.0",
+   "lean_toolchain": "leanprover/lean4:v4.29.0",
+   "repo_url": null,
+   "revision": null,
+   "subdir": null,
+   "imports": "import Mathlib",
+   "description": "Lean 4.29.0 with Mathlib",
+   "mathlib_rev": "v4.29.0",
+   "image": "eureka-engine/lean-4.29.0",
+   "warm": 1,
+   "lean_version": "4.29.0",
+   "mathlib": {
+    "rev": "8a178386ffc0f5fef0b77738bb5449d50efeea95",
+    "input_rev": "v4.29.0"
+   },
+   "dependencies": [
+    {
+     "name": "mathlib",
+     "rev": "8a178386ffc0",
+     "input_rev": "v4.29.0"
+    },
+    {
+     "name": "plausible",
+     "rev": "83e90935a17c",
+     "input_rev": "main"
+    },
+    {
+     "name": "LeanSearchClient",
+     "rev": "c5d5b8fe6e51",
+     "input_rev": "main"
+    },
+    {
+     "name": "importGraph",
+     "rev": "48d5698bc464",
+     "input_rev": "main"
+    },
+    {
+     "name": "proofwidgets",
+     "rev": "3c52dee17f0c",
+     "input_rev": "v0.0.95"
+    },
+    {
+     "name": "aesop",
+     "rev": "7152850e7b21",
+     "input_rev": "master"
+    },
+    {
+     "name": "Qq",
+     "rev": "707efb56d069",
+     "input_rev": "master"
+    },
+    {
+     "name": "batteries",
+     "rev": "756e3321fd3b",
+     "input_rev": "main"
+    },
+    {
+     "name": "Cli",
+     "rev": "7802da01beb5",
+     "input_rev": "v4.29.0"
+    }
+   ]
+  },
+  {
+   "name": "lean-4.28.0",
+   "lean_toolchain": "leanprover/lean4:v4.28.0",
+   "repo_url": null,
+   "revision": null,
+   "subdir": null,
+   "imports": "import Mathlib",
+   "description": "Lean 4.28.0 with Mathlib",
+   "mathlib_rev": "v4.28.0",
+   "image": "eureka-engine/lean-4.28.0",
+   "warm": 1,
+   "lean_version": "4.28.0",
+   "mathlib": {
+    "rev": "8f9d9cff6bd728b17a24e163c9402775d9e6a365",
+    "input_rev": "v4.28.0"
+   },
+   "dependencies": [
+    {
+     "name": "mathlib",
+     "rev": "8f9d9cff6bd7",
+     "input_rev": "v4.28.0"
+    },
+    {
+     "name": "plausible",
+     "rev": "55c8532eb21e",
+     "input_rev": "main"
+    },
+    {
+     "name": "LeanSearchClient",
+     "rev": "c5d5b8fe6e51",
+     "input_rev": "main"
+    },
+    {
+     "name": "importGraph",
+     "rev": "85b59af46828",
+     "input_rev": "main"
+    },
+    {
+     "name": "proofwidgets",
+     "rev": "be3b2e63b1bb",
+     "input_rev": "v0.0.87"
+    },
+    {
+     "name": "aesop",
+     "rev": "f642a64c76df",
+     "input_rev": "master"
+    },
+    {
+     "name": "Qq",
+     "rev": "b8f98e9087e0",
+     "input_rev": "master"
+    },
+    {
+     "name": "batteries",
+     "rev": "495c008c3e3f",
+     "input_rev": "main"
+    },
+    {
+     "name": "Cli",
+     "rev": "4f10f47646cb",
+     "input_rev": "v4.28.0"
+    }
+   ]
+  },
+  {
+   "name": "lean-4.27.0",
+   "lean_toolchain": "leanprover/lean4:v4.27.0",
+   "repo_url": null,
+   "revision": null,
+   "subdir": null,
+   "imports": "import Mathlib",
+   "description": "Lean 4.27.0 with Mathlib",
+   "mathlib_rev": "v4.27.0",
+   "image": "eureka-engine/lean-4.27.0",
+   "warm": 1,
+   "lean_version": "4.27.0",
+   "mathlib": {
+    "rev": "a3a10db0e9d66acbebf76c5e6a135066525ac900",
+    "input_rev": "v4.27.0"
+   },
+   "dependencies": [
+    {
+     "name": "mathlib",
+     "rev": "a3a10db0e9d6",
+     "input_rev": "v4.27.0"
+    },
+    {
+     "name": "plausible",
+     "rev": "009dc1e6f2fe",
+     "input_rev": "main"
+    },
+    {
+     "name": "LeanSearchClient",
+     "rev": "5ce7f0a355f5",
+     "input_rev": "main"
+    },
+    {
+     "name": "importGraph",
+     "rev": "8f497d55985a",
+     "input_rev": "main"
+    },
+    {
+     "name": "proofwidgets",
+     "rev": "c04225ee7c05",
+     "input_rev": "v0.0.85"
+    },
+    {
+     "name": "aesop",
+     "rev": "cb837cc26236",
+     "input_rev": "master"
+    },
+    {
+     "name": "Qq",
+     "rev": "bd58c9efe208",
+     "input_rev": "master"
+    },
+    {
+     "name": "batteries",
+     "rev": "b25b36a7caf8",
+     "input_rev": "main"
+    },
+    {
+     "name": "Cli",
+     "rev": "55c37290ff61",
+     "input_rev": "v4.27.0"
+    }
+   ]
+  },
+  {
+   "name": "lean-4.26.0",
+   "lean_toolchain": "leanprover/lean4:v4.26.0",
+   "repo_url": null,
+   "revision": null,
+   "subdir": null,
+   "imports": "import Mathlib",
+   "description": "Lean 4.26.0 with Mathlib",
+   "mathlib_rev": "v4.26.0",
+   "image": "eureka-engine/lean-4.26.0",
+   "warm": 1
+  },
+  {
+   "name": "lean-4.25.1",
+   "lean_toolchain": "leanprover/lean4:v4.25.1",
+   "repo_url": null,
+   "revision": null,
+   "subdir": null,
+   "imports": "import Mathlib",
+   "description": "Lean 4.25.1 with Mathlib",
+   "mathlib_rev": "v4.25.1",
+   "image": "eureka-engine/lean-4.25.1",
+   "warm": 1
+  },
+  {
+   "name": "lean-4.24.0",
+   "lean_toolchain": "leanprover/lean4:v4.24.0",
+   "repo_url": null,
+   "revision": null,
+   "subdir": null,
+   "imports": "import Mathlib",
+   "description": "Lean 4.24.0 with Mathlib",
+   "mathlib_rev": "v4.24.0",
+   "image": "eureka-engine/lean-4.24.0",
+   "warm": 1,
+   "lean_version": "4.24.0",
+   "mathlib": {
+    "rev": "f897ebcf72cd16f89ab4577d0c826cd14afaafc7",
+    "input_rev": "v4.24.0"
+   },
+   "dependencies": [
+    {
+     "name": "mathlib",
+     "rev": "f897ebcf72cd",
+     "input_rev": "v4.24.0"
+    },
+    {
+     "name": "plausible",
+     "rev": "dfd06ebfe8d0",
+     "input_rev": "main"
+    },
+    {
+     "name": "LeanSearchClient",
+     "rev": "99657ad92e23",
+     "input_rev": "main"
+    },
+    {
+     "name": "importGraph",
+     "rev": "d768126816be",
+     "input_rev": "main"
+    },
+    {
+     "name": "proofwidgets",
+     "rev": "556caed0eadb",
+     "input_rev": "v0.0.74"
+    },
+    {
+     "name": "aesop",
+     "rev": "725ac8cd67ac",
+     "input_rev": "master"
+    },
+    {
+     "name": "Qq",
+     "rev": "dea6a3361fa3",
+     "input_rev": "master"
+    },
+    {
+     "name": "batteries",
+     "rev": "8da40b72fece",
+     "input_rev": "main"
+    },
+    {
+     "name": "Cli",
+     "rev": "91c18fa62838",
+     "input_rev": "main"
+    }
+   ]
+  },
+  {
+   "name": "lean-4.23.0",
+   "lean_toolchain": "leanprover/lean4:v4.23.0",
+   "repo_url": null,
+   "revision": null,
+   "subdir": null,
+   "imports": "import Mathlib",
+   "description": "Lean 4.23.0 with Mathlib",
+   "mathlib_rev": "v4.23.0",
+   "image": "eureka-engine/lean-4.23.0",
+   "warm": 1,
+   "lean_version": "4.23.0",
+   "mathlib": {
+    "rev": "37df177aaa770670452312393d4e84aaad56e7b6",
+    "input_rev": "v4.23.0"
+   },
+   "dependencies": [
+    {
+     "name": "mathlib",
+     "rev": "37df177aaa77",
+     "input_rev": "v4.23.0"
+    },
+    {
+     "name": "plausible",
+     "rev": "a22e7c1fa770",
+     "input_rev": "main"
+    },
+    {
+     "name": "LeanSearchClient",
+     "rev": "99657ad92e23",
+     "input_rev": "main"
+    },
+    {
+     "name": "importGraph",
+     "rev": "7fca1d4a1907",
+     "input_rev": "main"
+    },
+    {
+     "name": "proofwidgets",
+     "rev": "6e47cc88cfbf",
+     "input_rev": "v0.0.71"
+    },
+    {
+     "name": "aesop",
+     "rev": "247ff80701c7",
+     "input_rev": "master"
+    },
+    {
+     "name": "Qq",
+     "rev": "9b703a545097",
+     "input_rev": "master"
+    },
+    {
+     "name": "batteries",
+     "rev": "d117e2c28cba",
+     "input_rev": "main"
+    },
+    {
+     "name": "Cli",
+     "rev": "41c5d0b8814d",
+     "input_rev": "main"
+    }
+   ]
+  },
+  {
+   "name": "lean-4.22.0",
+   "lean_toolchain": "leanprover/lean4:v4.22.0",
+   "repo_url": null,
+   "revision": null,
+   "subdir": null,
+   "imports": "import Mathlib",
+   "description": "Lean 4.22.0 with Mathlib",
+   "mathlib_rev": "v4.22.0",
+   "image": "eureka-engine/lean-4.22.0",
+   "warm": 1,
+   "lean_version": "4.22.0",
+   "mathlib": {
+    "rev": "79e94a093aff4a60fb1b1f92d9681e407124c2ca",
+    "input_rev": "v4.22.0"
+   },
+   "dependencies": [
+    {
+     "name": "mathlib",
+     "rev": "79e94a093aff",
+     "input_rev": "v4.22.0"
+    },
+    {
+     "name": "plausible",
+     "rev": "b100ad4c5d74",
+     "input_rev": "v4.22.0"
+    },
+    {
+     "name": "LeanSearchClient",
+     "rev": "99657ad92e23",
+     "input_rev": "main"
+    },
+    {
+     "name": "importGraph",
+     "rev": "eb164a46de87",
+     "input_rev": "v4.22.0"
+    },
+    {
+     "name": "proofwidgets",
+     "rev": "1253a071e693",
+     "input_rev": "v0.0.68"
+    },
+    {
+     "name": "aesop",
+     "rev": "1256a1852272",
+     "input_rev": "v4.22.0"
+    },
+    {
+     "name": "Qq",
+     "rev": "917bfa5064b8",
+     "input_rev": "v4.22.0"
+    },
+    {
+     "name": "batteries",
+     "rev": "240676e9568c",
+     "input_rev": "v4.22.0"
+    },
+    {
+     "name": "Cli",
+     "rev": "c682c91d2d4d",
+     "input_rev": "main"
+    }
+   ]
+  },
+  {
+   "name": "lean-4.21.0",
+   "lean_toolchain": "leanprover/lean4:v4.21.0",
+   "repo_url": null,
+   "revision": null,
+   "subdir": null,
+   "imports": "import Mathlib",
+   "description": "Lean 4.21.0 with Mathlib",
+   "mathlib_rev": "v4.21.0",
+   "image": "eureka-engine/lean-4.21.0",
+   "warm": 1,
+   "lean_version": "4.21.0",
+   "mathlib": {
+    "rev": "308445d7985027f538e281e18df29ca16ede2ba3",
+    "input_rev": "v4.21.0"
+   },
+   "dependencies": [
+    {
+     "name": "mathlib",
+     "rev": "308445d79850",
+     "input_rev": "v4.21.0"
+    },
+    {
+     "name": "plausible",
+     "rev": "c4aa78186d38",
+     "input_rev": "main"
+    },
+    {
+     "name": "LeanSearchClient",
+     "rev": "6c62474116f5",
+     "input_rev": "main"
+    },
+    {
+     "name": "importGraph",
+     "rev": "d07bd64f1910",
+     "input_rev": "main"
+    },
+    {
+     "name": "proofwidgets",
+     "rev": "6980f6ca164d",
+     "input_rev": "v0.0.62"
+    },
+    {
+     "name": "aesop",
+     "rev": "8ff27701d003",
+     "input_rev": "master"
+    },
+    {
+     "name": "Qq",
+     "rev": "e9c65db48239",
+     "input_rev": "master"
+    },
+    {
+     "name": "batteries",
+     "rev": "8d2067bf5187",
+     "input_rev": "main"
+    },
+    {
+     "name": "Cli",
+     "rev": "7c6aef5f75a4",
+     "input_rev": "main"
+    }
+   ]
+  },
+  {
+   "name": "cslib",
+   "lean_toolchain": "leanprover/lean4:v4.35.0",
+   "repo_url": "https://github.com/leanprover/cslib.git",
+   "revision": "5b56df99362532c46e1175381fbbdd755bd56030",
+   "subdir": null,
+   "imports": "import Mathlib\nimport Cslib",
+   "description": "CSLib (https://github.com/leanprover/cslib/) on Lean 4.35.0",
+   "mathlib_rev": null,
+   "image": "eureka-engine/cslib",
+   "warm": 1,
+   "lean_version": "4.35.0",
+   "mathlib": {
+    "rev": "56a005855ea17e0b0958f73ec801ae140b0a1679",
+    "input_rev": "v4.35.0"
+   },
+   "dependencies": [
+    {
+     "name": "mathlib",
+     "rev": "56a005855ea1",
+     "input_rev": "v4.35.0"
+    },
+    {
+     "name": "plausible",
+     "rev": "dfa4f38190d0",
+     "input_rev": "main"
+    },
+    {
+     "name": "LeanSearchClient",
+     "rev": "d6b4c7be5be7",
+     "input_rev": "main"
+    },
+    {
+     "name": "importGraph",
+     "rev": "a41f0e9a4dea",
+     "input_rev": "main"
+    },
+    {
+     "name": "proofwidgets",
+     "rev": "df72b022e558",
+     "input_rev": "main"
+    },
+    {
+     "name": "aesop",
+     "rev": "4a174c490d87",
+     "input_rev": "master"
+    },
+    {
+     "name": "Qq",
+     "rev": "dce0ad79c486",
+     "input_rev": "master"
+    },
+    {
+     "name": "batteries",
+     "rev": "66e469188fe0",
+     "input_rev": "main"
+    },
+    {
+     "name": "Cli",
+     "rev": "c24fe6078c63",
+     "input_rev": "v4.35.0"
+    }
+   ]
+  },
+  {
+   "name": "physlib",
+   "lean_toolchain": "leanprover/lean4:v4.34.1",
+   "repo_url": "https://github.com/leanprover-community/physlib.git",
+   "revision": "9b22984adeb0ed3d15e8ccc9cd5aea2c790b5687",
+   "subdir": null,
+   "imports": "import Mathlib\nimport Physlib\nimport QuantumInfo",
+   "description": "Physlib (https://github.com/leanprover-community/physlib/) on Lean 4.34.1",
+   "mathlib_rev": null,
+   "image": "eureka-engine/physlib",
+   "warm": 1,
+   "lean_version": "4.34.1",
+   "mathlib": {
+    "rev": "d13f23b723b8a846827a245b89c10fc7d3f11612",
+    "input_rev": "v4.34.1"
+   },
+   "dependencies": [
+    {
+     "name": "mathlib",
+     "rev": "d13f23b723b8",
+     "input_rev": "v4.34.1"
+    },
+    {
+     "name": "«doc-gen4»",
+     "rev": "953c8992d174",
+     "input_rev": "v4.34.1"
+    },
+    {
+     "name": "plausible",
+     "rev": "118aa17ee846",
+     "input_rev": "main"
+    },
+    {
+     "name": "LeanSearchClient",
+     "rev": "ddf04cf3949f",
+     "input_rev": "main"
+    },
+    {
+     "name": "importGraph",
+     "rev": "e928b7254487",
+     "input_rev": "main"
+    },
+    {
+     "name": "proofwidgets",
+     "rev": "106ff4fafc74",
+     "input_rev": "main"
+    },
+    {
+     "name": "aesop",
+     "rev": "355695d523e4",
+     "input_rev": "master"
+    },
+    {
+     "name": "Qq",
+     "rev": "6a489d9af5d0",
+     "input_rev": "master"
+    },
+    {
+     "name": "batteries",
+     "rev": "f2effa3d803f",
+     "input_rev": "main"
+    },
+    {
+     "name": "leansqlite",
+     "rev": "f9cdb9eacb5c",
+     "input_rev": "main"
+    },
+    {
+     "name": "Cli",
+     "rev": "e92c9f15fdfa",
+     "input_rev": "v4.34.0"
+    },
+    {
+     "name": "UnicodeBasic",
+     "rev": "0e569d08b644",
+     "input_rev": "main"
+    },
+    {
+     "name": "BibtexQuery",
+     "rev": "4d8616fd4870",
+     "input_rev": "master"
+    },
+    {
+     "name": "MD4Lean",
+     "rev": "31907cc18f48",
+     "input_rev": "main"
+    }
+   ]
+  },
+  {
+   "name": "primegapslib",
+   "lean_toolchain": "leanprover/lean4:v4.33.0-rc1",
+   "repo_url": "https://github.com/AxiomMath/PrimeGapsLib.git",
+   "revision": "1faa7b14e82ddebc2772dfb9153922f01b106477",
+   "subdir": null,
+   "imports": "import Mathlib\nimport PrimeGaps",
+   "description": "PrimeGapsLib (https://github.com/AxiomMath/PrimeGapsLib/) on Lean 4.33.0-rc1",
+   "mathlib_rev": null,
+   "image": "eureka-engine/primegapslib",
+   "warm": 1,
+   "lean_version": "4.33.0-rc1",
+   "mathlib": {
+    "rev": "288f16d9a07189233a9bc5e1c143c38d1f3f4d37",
+    "input_rev": "288f16d9a07189233a9bc5e1c143c38d1f3f4d37"
+   },
+   "dependencies": [
+    {
+     "name": "PrimeNumberTheoremAnd",
+     "rev": "2667e414c38e",
+     "input_rev": "main"
+    },
+    {
+     "name": "mathlib",
+     "rev": "288f16d9a071",
+     "input_rev": "288f16d9a07189233a9bc5e1c143c38d1f3f4d37"
+    },
+    {
+     "name": "checkdecls",
+     "rev": "3d425859e73f",
+     "input_rev": ""
+    },
+    {
+     "name": "LeanArchitect",
+     "rev": "d9013cc08bd2",
+     "input_rev": "v4.32.0-rc1"
+    },
+    {
+     "name": "plausible",
+     "rev": "b1c4a69a7e24",
+     "input_rev": "main"
+    },
+    {
+     "name": "LeanSearchClient",
+     "rev": "0498c7c070c1",
+     "input_rev": "main"
+    },
+    {
+     "name": "importGraph",
+     "rev": "18a90119a5d3",
+     "input_rev": "main"
+    },
+    {
+     "name": "proofwidgets",
+     "rev": "b1436dc749e7",
+     "input_rev": "main"
+    },
+    {
+     "name": "aesop",
+     "rev": "57d3325be72a",
+     "input_rev": "master"
+    },
+    {
+     "name": "Qq",
+     "rev": "ee41917ae11d",
+     "input_rev": "master"
+    },
+    {
+     "name": "batteries",
+     "rev": "2ccad61f0f1b",
+     "input_rev": "main"
+    },
+    {
+     "name": "Cli",
+     "rev": "da07ca808b67",
+     "input_rev": "v4.33.0-rc1"
+    }
+   ]
+  },
+  {
+   "name": "aeneas",
+   "lean_toolchain": "leanprover/lean4:v4.35.0",
+   "repo_url": "https://github.com/AeneasVerif/aeneas.git",
+   "revision": "fc321a28317f458338ce01fe684927eae0fa8f9e",
+   "subdir": "backends/lean",
+   "imports": "import Mathlib\nimport Aeneas",
+   "description": "Aeneas (https://github.com/AeneasVerif/aeneas/), the Lean backend for verifying Rust programs, with Mathlib on Lean 4.35.0",
+   "mathlib_rev": null,
+   "image": "eureka-engine/aeneas",
+   "warm": 1,
+   "build_env": {
+    "CI": "1"
+   },
+   "lean_version": "4.35.0",
+   "mathlib": {
+    "rev": "56a005855ea17e0b0958f73ec801ae140b0a1679",
+    "input_rev": "v4.35.0"
+   },
+   "dependencies": [
+    {
+     "name": "mathlib",
+     "rev": "56a005855ea1",
+     "input_rev": "v4.35.0"
+    },
+    {
+     "name": "plausible",
+     "rev": "dfa4f38190d0",
+     "input_rev": "main"
+    },
+    {
+     "name": "LeanSearchClient",
+     "rev": "d6b4c7be5be7",
+     "input_rev": "main"
+    },
+    {
+     "name": "importGraph",
+     "rev": "a41f0e9a4dea",
+     "input_rev": "main"
+    },
+    {
+     "name": "proofwidgets",
+     "rev": "df72b022e558",
+     "input_rev": "main"
+    },
+    {
+     "name": "aesop",
+     "rev": "4a174c490d87",
+     "input_rev": "master"
+    },
+    {
+     "name": "Qq",
+     "rev": "dce0ad79c486",
+     "input_rev": "master"
+    },
+    {
+     "name": "batteries",
+     "rev": "66e469188fe0",
+     "input_rev": "main"
+    },
+    {
+     "name": "Cli",
+     "rev": "c24fe6078c63",
+     "input_rev": "v4.35.0"
+    }
+   ]
+  },
+  {
+   "name": "tauceti",
+   "lean_toolchain": "leanprover/lean4:v4.36.0-rc1",
+   "repo_url": "https://github.com/TauCetiProject/TauCeti.git",
+   "revision": "469cd8e08a918e133b260bcad0b60b8a1daf591a",
+   "subdir": null,
+   "imports": "import Mathlib\nimport TauCeti",
+   "description": "TauCeti (https://github.com/TauCetiProject/TauCeti/), the Lean FRO's AI-welcome library downstream of Mathlib (AI implements and reviews, humans write roadmaps and rubrics), with Mathlib on Lean 4.36.0-rc1",
+   "mathlib_rev": null,
+   "image": "eureka-engine/tauceti",
+   "warm": 1,
+   "umbrella": "TauCeti",
+   "build_env": {
+    "CI": "1"
+   },
+   "lean_version": "4.36.0-rc1",
+   "mathlib": {
+    "rev": "79d0395a1825a6264ad5d269e35e60537518955e",
+    "input_rev": "79d0395a1825a6264ad5d269e35e60537518955e"
+   },
+   "dependencies": [
+    {
+     "name": "TauCeti",
+     "rev": "",
+     "input_rev": ""
+    },
+    {
+     "name": "«doc-gen4»",
+     "rev": "d25c28427ff9",
+     "input_rev": "d25c28427ff9693ea711584a7037da22cdeee1c8"
+    },
+    {
+     "name": "mathlib",
+     "rev": "79d0395a1825",
+     "input_rev": "79d0395a1825a6264ad5d269e35e60537518955e"
+    },
+    {
+     "name": "leansqlite",
+     "rev": "8fbbeb74fadc",
+     "input_rev": "main"
+    },
+    {
+     "name": "Cli",
+     "rev": "da07ca808b67",
+     "input_rev": "v4.33.0-rc1"
+    },
+    {
+     "name": "UnicodeBasic",
+     "rev": "e121ce8ad4ee",
+     "input_rev": "main"
+    },
+    {
+     "name": "BibtexQuery",
+     "rev": "f6ec38a849cd",
+     "input_rev": "master"
+    },
+    {
+     "name": "MD4Lean",
+     "rev": "31907cc18f48",
+     "input_rev": "main"
+    },
+    {
+     "name": "plausible",
+     "rev": "b1c4a69a7e24",
+     "input_rev": "main"
+    },
+    {
+     "name": "LeanSearchClient",
+     "rev": "c5d5b8fe6e51",
+     "input_rev": "main"
+    },
+    {
+     "name": "importGraph",
+     "rev": "18a90119a5d3",
+     "input_rev": "main"
+    },
+    {
+     "name": "proofwidgets",
+     "rev": "b1436dc749e7",
+     "input_rev": "main"
+    },
+    {
+     "name": "aesop",
+     "rev": "57d3325be72a",
+     "input_rev": "master"
+    },
+    {
+     "name": "Qq",
+     "rev": "ee41917ae11d",
+     "input_rev": "master"
+    },
+    {
+     "name": "batteries",
+     "rev": "31a49105f960",
+     "input_rev": "main"
+    }
+   ],
+   "excluded_modules": [
+    {
+     "module": "TauCeti.Algebra.Polynomial.Eval.OneSided",
+     "declaration": "Polynomial.signRight",
+     "conflicts_with": "Mathlib.Analysis.Polynomial.SignRight",
+     "dependents": [
+      "TauCeti.Algebra.Polynomial.RealClosed.Sampling",
+      "TauCeti.Algebra.Polynomial.RealClosed.Sign",
+      "TauCeti.Algebra.Polynomial.Sturm.CauchyIndex.Basic",
+      "TauCeti.Algebra.Polynomial.Sturm.CauchyIndex.Sequence",
+      "TauCeti.Algebra.Polynomial.Sturm.HalfLine",
+      "TauCeti.Algebra.Polynomial.Sturm.Infinity",
+      "TauCeti.Algebra.Polynomial.Sturm.Local",
+      "TauCeti.Algebra.Polynomial.Sturm.OneSided",
+      "TauCeti.Algebra.Polynomial.Sturm.SignedRemainders",
+      "TauCeti.Algebra.Polynomial.Sturm.Signs",
+      "TauCeti.Algebra.Polynomial.Sturm.Sum",
+      "TauCeti.Algebra.Polynomial.Sturm.Tarski",
+      "TauCeti.Algebra.Polynomial.Sturm.Variation",
+      "TauCeti.Geometry.RealAlgebraic.CAD.Existence",
+      "TauCeti.Geometry.RealAlgebraic.CAD.Lazard.Basic",
+      "TauCeti.Geometry.RealAlgebraic.CAD.Lazard.Projection",
+      "TauCeti.Geometry.RealAlgebraic.CAD.McCallum.Basic",
+      "TauCeti.Geometry.RealAlgebraic.CAD.McCallum.Existence",
+      "TauCeti.Geometry.RealAlgebraic.CAD.McCallum.SignInvariant",
+      "TauCeti.Geometry.RealAlgebraic.Projection.McCallum.SignInvariant",
+      "TauCeti.Geometry.RealAlgebraic.Semialgebraic.FamilyRoots",
+      "TauCeti.Geometry.RealAlgebraic.Semialgebraic.RootCount",
+      "TauCeti.Geometry.RealAlgebraic.Semialgebraic.SharedRoots",
+      "TauCeti.Geometry.RealAlgebraic.Semialgebraic.Thom",
+      "TauCeti.Geometry.RealAlgebraic.SignDetermination.WholeLine",
+      "TauCeti.Geometry.RealAlgebraic.Stack.Lazard.Semialgebraic",
+      "TauCeti.Geometry.RealAlgebraic.Stack.Semialgebraic",
+      "TauCeti.RingTheory.Polynomial.Subresultant.CauchyIndex"
+     ]
+    }
+   ]
+  }
+ ]
+}

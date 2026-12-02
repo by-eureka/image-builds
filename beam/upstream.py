@@ -1,0 +1,77 @@
+"""Resolve the upstream default branch's successful Linux Beam builds and matching SDK assets."""
+import base64
+import io
+import json
+import re
+import subprocess
+import zipfile
+
+UPSTREAM = 'repos/leanprover/lean-beam'
+
+
+def gh(path):
+    return subprocess.check_output(['gh', 'api', path])
+
+
+def api(path):
+    return json.loads(gh(path))
+
+
+def successful_run(workflow, branch, commit):
+    runs = api(f'{UPSTREAM}/actions/workflows/{workflow}/runs?branch={branch}&head_sha={commit}&event=push&per_page=100')
+    return next((r for r in runs['workflow_runs'] if r['head_sha'] == commit and r['conclusion'] == 'success'), None)
+
+
+def record(toolchain, beam, evidence):
+    repo, version = toolchain.split(':')
+    sdk = api(f'repos/{repo}/releases/tags/{version}')
+    archive, = [a for a in sdk['assets'] if a['name'].endswith('-linux.tar.zst')]
+    digest = archive.get('digest') or ''
+    if not re.fullmatch(r'sha256:[a-f0-9]{64}', digest):
+        raise ValueError(f'No published sha256 for {toolchain}')
+    return dict(toolchain=toolchain, beam=beam, ci=evidence, sdk_url=archive['browser_download_url'],
+                sdk_sha=digest.removeprefix('sha256:'), mathlib=None)
+
+
+def matrix():
+    branch = api(UPSTREAM)['default_branch']
+    commit = api(f'{UPSTREAM}/commits/{branch}')['sha']
+    run = successful_run('ci.yml', branch, commit)
+    if not run:
+        raise RuntimeError(f'Upstream CI has not passed for {branch}@{commit}')
+    jobs = api(f'{UPSTREAM}/actions/runs/{run["id"]}/jobs?per_page=100')
+    if jobs['total_count'] > len(jobs['jobs']):
+        raise RuntimeError('Upstream job matrix exceeds one page')
+    output = []
+    for job in jobs['jobs']:
+        m = re.fullmatch(r'beam-toolchain-compat \(ubuntu-latest, (leanprover/lean4:v[0-9.]+(?:-rc[0-9]+)?)\)', job['name'])
+        if not m or job['conclusion'] != 'success':
+            continue
+        row = record(m[1], commit, job['html_url'])
+        version = m[1].split(':')[1]
+        # A newly qualified Lean release can precede the corresponding Mathlib tag.
+        tags = api('repos/leanprover-community/mathlib4/git/matching-refs/tags/' + version)
+        if any(t['ref'] == f'refs/tags/{version}' for t in tags):
+            gitref = api('repos/leanprover-community/mathlib4/commits/' + version)['sha']
+            contents = api(f'repos/leanprover-community/mathlib4/contents/lean-toolchain?ref={gitref}')
+            if base64.b64decode(contents['content']).decode().strip() == m[1]:
+                row['mathlib'] = gitref
+        output.append(row)
+    if not output:
+        raise RuntimeError('No successful Linux toolchain compatibility jobs')
+    nightlies = api(f'{UPSTREAM}/actions/workflows/nightly.yml/runs?branch={branch}&head_sha={commit}&status=success&per_page=100')
+    nightly = next((r for r in nightlies['workflow_runs'] if r['event'] in ('schedule','push','workflow_dispatch') and r['head_sha'] == commit), None)
+    if nightly:
+        artifacts = api(f'{UPSTREAM}/actions/runs/{nightly["id"]}/artifacts')
+        a = next((a for a in artifacts['artifacts'] if a['name'] == 'nightly-native-qualification' and not a['expired']), None)
+        if a:
+            with zipfile.ZipFile(io.BytesIO(gh(f'{UPSTREAM}/actions/artifacts/{a["id"]}/zip'))) as z:
+                toolchain = z.read('selection/toolchain.txt').decode().strip()
+            if not re.fullmatch(r'leanprover/lean4-nightly:nightly-\d{4}-\d{2}-\d{2}', toolchain):
+                raise ValueError('Invalid nightly selection report')
+            output.append(record(toolchain, commit, nightly['html_url']))
+    return sorted(output, key=lambda x:x['toolchain'])
+
+
+if __name__ == '__main__':
+    print(json.dumps(matrix(), indent=2))
