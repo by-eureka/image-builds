@@ -43,14 +43,27 @@ PY
     imports=${imports//\\n/$'\n'}
     local compat
     compat=$(python3 docker/compat-variant.py "$version")
+    local arch sdk_file sdk_url sdk_sha
+    arch=$(docker version --format '{{.Server.Arch}}')
+    sdk_file="lean-${version}-linux.tar.zst"
+    case "$arch" in
+        arm64) sdk_file="lean-${version}-linux_aarch64.tar.zst" ;;
+        amd64) ;;
+        *) echo "Unsupported Docker architecture $arch" >&2; return 1 ;;
+    esac
+    local sdk_record
+    sdk_record=$(curl -fsSL --retry 3 "https://api.github.com/repos/leanprover/lean4/releases/tags/v$version" |
+        python3 -c 'import json,sys; a, = [a for a in json.load(sys.stdin)["assets"] if a["name"] == sys.argv[1]]; print(a["browser_download_url"], a["digest"].removeprefix("sha256:"))' "$sdk_file")
+    read -r sdk_url sdk_sha <<< "$sdk_record"
     echo "building $image (Lean $version, compat $compat)"
     docker build -f docker/Dockerfile.env -t "$image" \
+        --build-arg SDK_URL="$sdk_url" --build-arg SDK_SHA="$sdk_sha" \
         --build-arg LEAN_VERSION="$version" --build-arg MATHLIB_REV="$mathlib_rev" \
         --build-arg REPO_URL="$repo_url" --build-arg REPO_REV="$repo_rev" \
         --build-arg IMPORTS="$imports" --build-arg ENV_NAME="$name" \
         --build-arg COMPAT="$compat" --build-arg PROJECT_BASE="${PROJECT_BASE:-project-build}" \
         --build-arg SUBDIR="$subdir" --build-arg BUILD_ENV="$build_env" --build-arg UMBRELLA="$umbrella" \
-        . 2>&1 | tee "logs/build-$name.log" | grep -E "^#[0-9]+ (naming|DONE|ERROR)|error|Error|^\+ " || true
+        . 2>&1 | tee "logs/build-$name.log"
     docker image inspect "$image" --format "built {{.RepoTags}} ({{.Size}} bytes)"
 }
 

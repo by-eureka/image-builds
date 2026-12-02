@@ -6,7 +6,7 @@ on:
     inputs:
       family:
         type: choice
-        options: [beam, engine]
+        options: [beam, engine, all]
         default: beam
       selection:
         description: Version tag, Engine environment, or all
@@ -20,28 +20,42 @@ permissions:
   contents: read
   actions: read
 concurrency:
-  group: image-release
+  group: ${{ (github.event_name == 'schedule' || inputs.publish) && 'image-release' || format('image-verify-{0}-{1}', inputs.family, inputs.selection) }}
   cancel-in-progress: false
 jobs:
   plan:
     if: github.ref == 'refs/heads/main' && (github.event_name != 'schedule' || vars.DAILY_PUBLISH == 'true')
     runs-on: ubuntu-24.04
     outputs:
+      pending: ${{ steps.plan.outputs.pending }}
       matrix: ${{ steps.plan.outputs.matrix }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
+      - if: github.event_name == 'schedule' || inputs.publish
+        env:
+          HUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          test -n "$HUB_TOKEN" || { echo 'Missing DOCKERHUB_TOKEN' >&2; exit 1; }
+          printf '%s' "$HUB_TOKEN" | docker login --username debganguly --password-stdin
       - id: plan
         env:
+          FILTER_RELEASED: ${{ github.event_name == 'schedule' || inputs.publish == true }}
           GH_TOKEN: ${{ github.token }}
-          FAMILY: ${{ inputs.family || 'beam' }}
+          FAMILY: ${{ inputs.family || 'all' }}
           SELECTION: ${{ inputs.selection || 'all' }}
         run: |
           python3 scripts/plan.py "$FAMILY" "$SELECTION" > "$RUNNER_TEMP/matrix.json"
           jq -r '.include[].spec | [.family,.name,.source,.build] | @tsv' "$RUNNER_TEMP/matrix.json" >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$FILTER_RELEASED" == true ]]; then
+            python3 scripts/pending.py "$RUNNER_TEMP/matrix.json"
+          fi
+          echo "pending=$(jq '.include | length > 0' "$RUNNER_TEMP/matrix.json")" >> "$GITHUB_OUTPUT"
           echo "matrix=$(cat "$RUNNER_TEMP/matrix.json")" >> "$GITHUB_OUTPUT"
   version:
+    name: ${{ matrix.spec.family }} / ${{ matrix.spec.name }}
+    if: needs.plan.outputs.pending == 'true'
     needs: plan
     strategy:
       fail-fast: false

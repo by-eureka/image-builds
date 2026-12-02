@@ -78,10 +78,13 @@ def engine_specs(selection):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
-    parser.add_argument('family', choices=['beam','engine'])
+    parser.add_argument('family', choices=['beam','engine','all'])
     parser.add_argument('selection', default='all', nargs='?')
     opts = parser.parse_args()
-    rows = list((beam_specs if opts.family == 'beam' else engine_specs)(opts.selection))
+    rows = []
+    for family, discover in [('beam', beam_specs), ('engine', engine_specs)]:
+        if opts.family in (family,'all'):
+            rows.extend(discover(opts.selection))
     if not rows:
         sys.exit(f'No qualified build for {opts.family}/{opts.selection}')
     print(json.dumps({'include':[{'spec':row} for row in rows]}, separators=(',',':')))

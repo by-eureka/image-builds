@@ -4,7 +4,6 @@ import json
 import os
 from pathlib import Path
 import platform
-import re
 import subprocess
 import sys
 import urllib.request
@@ -94,6 +93,9 @@ def build(row, arch, publish):
         if set(platforms(index)) != {arch}:
             raise RuntimeError('Wrong platform in staged image')
         ref = row['repo']+'@'+digest
+        # Release jobs run on a disposable native runner. Drop this job's BuildKit
+        # container/cache before pulling the image into the runner's Docker daemon.
+        command('docker','buildx','rm',os.environ['BUILDER_NAME'])
         command('docker','pull','--platform','linux/'+arch,ref)
     got = subprocess.check_output(['docker','inspect','--type','image','--format','{{.Os}}/{{.Architecture}}',ref], text=True).strip()
     if got != 'linux/'+arch:
