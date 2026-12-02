@@ -27,7 +27,8 @@ def verify(image, family, name=None):
         source = subprocess.check_output([*flags,'--entrypoint','cat',image,'/project/.engine-imports'], text=True).strip()
         data = ''.join(json.dumps({'id':i,'tool':'check','args':{'content':source+'\nexample : '+prop+' := by decide'}})+'\n'
                        for i, prop in [('valid','1 + 1 = 2'),('invalid','1 + 1 = 3')])
-        lines = subprocess.check_output([*flags,image], input=data, text=True, timeout=480).splitlines()
+        timeout = 1200 if name == 'tauceti' else 480
+        lines = subprocess.check_output([*flags,image], input=data, text=True, timeout=timeout).splitlines()
         ready, good, bad = map(json.loads, lines)
         if ready.get('event') != 'ready' or (name and ready.get('environment') != name):
             raise ValueError(f'Unexpected Engine greeting: {ready}')

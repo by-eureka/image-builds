@@ -181,6 +181,14 @@ def main():
     (root / ".engine-imports").write_text("\n".join(imports) + "\n")
     if a.umbrella:
         (root / ".engine-umbrella-excluded").write_text(json.dumps(excluded, indent=1) + "\n")
+    # The generated umbrella gives each module a large Lake setup record. The
+    # worker imports compiled modules directly from the recorded search path.
+    if a.umbrella:
+        removed_bytes = 0
+        for metadata in (project / ".lake/build").rglob("*.setup.json"):
+            removed_bytes += metadata.stat().st_size
+            metadata.unlink()
+        print(f"Removed {removed_bytes:,} bytes of generated Lake setup metadata", flush=True)
     # Drop Lake's own cache binary and the git history to keep the image small. Lake is not
     # used after this point (it would want the git metadata back).
     for path in project.glob(".lake/packages/mathlib/.lake/build/bin/cache*"):
