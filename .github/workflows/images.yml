@@ -20,28 +20,39 @@ permissions:
   contents: read
   actions: read
 concurrency:
-  group: ${{ (github.event_name == 'schedule' || inputs.publish) && 'image-release' || format('image-verify-{0}-{1}', inputs.family, inputs.selection) }}
+  group: ${{ ((github.event_name == 'schedule' && vars.DAILY_PUBLISH != 'false') || inputs.publish) && 'image-release' || format('image-verify-{0}-{1}', inputs.family, inputs.selection) }}
   cancel-in-progress: false
 jobs:
   plan:
-    if: github.ref == 'refs/heads/main' && (github.event_name != 'schedule' || vars.DAILY_PUBLISH == 'true')
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     outputs:
       pending: ${{ steps.plan.outputs.pending }}
+      publish: ${{ steps.mode.outputs.publish }}
       matrix: ${{ steps.plan.outputs.matrix }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
-      - if: github.event_name == 'schedule' || inputs.publish
+      - id: mode
         env:
+          REQUESTED: ${{ inputs.publish || (github.event_name == 'schedule' && vars.DAILY_PUBLISH != 'false') }}
+          REQUIRED: ${{ inputs.publish == true }}
           HUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
         run: |
-          test -n "$HUB_TOKEN" || { echo 'Missing DOCKERHUB_TOKEN' >&2; exit 1; }
-          printf '%s' "$HUB_TOKEN" | docker login --username debganguly --password-stdin
+          publish=false
+          if [[ "$REQUESTED" == true && -n "$HUB_TOKEN" ]]; then
+            printf '%s' "$HUB_TOKEN" | docker login --username debganguly --password-stdin
+            publish=true
+          elif [[ "$REQUIRED" == true ]]; then
+            echo 'Missing DOCKERHUB_TOKEN' >&2
+            exit 1
+          fi
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
       - id: plan
         env:
-          FILTER_RELEASED: ${{ github.event_name == 'schedule' || inputs.publish == true }}
+          FILTER_RELEASED: ${{ steps.mode.outputs.publish }}
+          SCHEDULED: ${{ github.event_name == 'schedule' }}
           GH_TOKEN: ${{ github.token }}
           FAMILY: ${{ inputs.family || 'all' }}
           SELECTION: ${{ inputs.selection || 'all' }}
@@ -55,7 +66,7 @@ jobs:
           echo "matrix=$(cat "$RUNNER_TEMP/matrix.json")" >> "$GITHUB_OUTPUT"
   version:
     name: ${{ matrix.spec.family }} / ${{ matrix.spec.name }}
-    if: needs.plan.outputs.pending == 'true'
+    if: needs.plan.outputs.pending == 'true' && (github.event_name != 'schedule' || needs.plan.outputs.publish == 'true')
     needs: plan
     strategy:
       fail-fast: false
@@ -64,6 +75,24 @@ jobs:
     uses: ./.github/workflows/version.yml
     with:
       spec: ${{ toJSON(matrix.spec) }}
-      publish: ${{ github.event_name == 'schedule' || inputs.publish == true }}
+      publish: ${{ needs.plan.outputs.publish == 'true' }}
     secrets:
       hub_token: ${{ secrets.DOCKERHUB_TOKEN }}
+  public-catalog:
+    if: >-
+      always() && !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.publish == 'true' &&
+      inputs.family != 'engine'
+    needs: [plan, version]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/plan.py beam all > "$RUNNER_TEMP/qualified.json"
+      - name: Update the public catalog from published Docker Hub manifests
+        env:
+          HUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: python3 scripts/overview.py "$RUNNER_TEMP/qualified.json" --update

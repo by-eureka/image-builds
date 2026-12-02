@@ -33,7 +33,12 @@ def spec(family, name, args, sdks, evidence):
 
 
 def beam_specs(selection):
-    for row in upstream.matrix():
+    candidates = upstream.matrix()
+    if selection == 'canary':
+        stable = [r for r in candidates if r['mathlib'] and re.fullmatch(r'v[0-9.]+',r['toolchain'].split(':')[1])]
+        candidates = [max(stable, key=lambda r: tuple(map(int,r['toolchain'].split(':v')[1].split('.'))))]
+        selection = 'all'
+    for row in candidates:
         version = row['toolchain'].split(':')[1]
         name = 'lean-' + version[1:] if version.startswith('v') else version
         if selection not in ('all', name):
@@ -55,6 +60,8 @@ def pinned(repository, ref):
 
 def engine_specs(selection):
     catalog = json.loads((ROOT/'engine/environments.json').read_text())
+    if selection == 'canary':
+        selection = catalog['environments'][0]['name']
     for env in catalog['environments']:
         name = env['name']
         if selection not in ('all', name):

@@ -1,0 +1,35 @@
+name: Pull request proof checks
+on:
+  pull_request:
+    paths: [beam/**, engine/**, scripts/**, .github/workflows/pr-proof.yml, .github/workflows/version.yml]
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: pr-proof-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+jobs:
+  native-proof:
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      matrix:
+        family: [beam, engine]
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Select a pinned Mathlib canary
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FAMILY: ${{ matrix.family }}
+        run: |
+          python3 scripts/plan.py "$FAMILY" canary | jq -ce '.include[0].spec' > "$RUNNER_TEMP/canary.json"
+      - name: Verify native proofs
+        run: |
+          sudo rm -rf /usr/local/lib/android/sdk /usr/share/dotnet /opt/ghc
+          export SPEC
+          SPEC=$(cat "$RUNNER_TEMP/canary.json")
+          python3 scripts/release.py test "$(docker version --format '{{.Server.Arch}}')"

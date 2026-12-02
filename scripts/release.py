@@ -6,6 +6,7 @@ from pathlib import Path
 import platform
 import subprocess
 import sys
+import tempfile
 import urllib.request
 
 from plan import REPOSITORIES
@@ -39,6 +40,19 @@ def platforms(index):
             raise ValueError(f'Unexpected manifest platform: {target}')
         result[arch] = item['digest']
     return result
+
+
+def check_evidence(repository, index, subject):
+    predicates = set()
+    for descriptor in index.get('manifests', []):
+        meta = descriptor.get('annotations', {})
+        if meta.get('vnd.docker.reference.type') != 'attestation-manifest' or meta.get('vnd.docker.reference.digest') != subject:
+            continue
+        statement, _ = manifest(repository + '@' + descriptor['digest'])
+        for layer in statement.get('layers', []):
+            predicates.add(layer.get('annotations', {}).get('in-toto.io/predicate-type', ''))
+    if 'https://spdx.dev/Document' not in predicates or not any(t.startswith('https://slsa.dev/provenance/') for t in predicates):
+        raise RuntimeError(f'Missing SBOM or provenance for {subject}')
 
 
 def check_visibility(row):
@@ -77,22 +91,30 @@ def build(row, arch, publish):
                 raise ValueError(f'Unexpected existing platform in {verified}')
             print('Reusing native proof-tested release',verified,digest)
             return
-        ref = f"{row['repo']}:candidate-{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}-{row['build']}-{arch}"
+
     args = dict(row['args'], SDK_URL=row['sdks'][arch]['url'], SDK_SHA=row['sdks'][arch]['sha'])
     build_args = [part for key, val in args.items() for part in ['--build-arg', key+'='+val]]
-    cmd = ['docker','buildx','build','--platform','linux/'+arch,'-t',ref,
+    cmd = ['docker','buildx','build','--platform','linux/'+arch,
            '-f','beam/Dockerfile' if family == 'beam' else 'engine/docker/Dockerfile.env']
+    with tempfile.TemporaryDirectory() as temp:
+        metadata = Path(temp)/'build.json'
+        if publish:
+            output = f"type=image,name={row['repo']},push-by-digest=true,name-canonical=true,push=true"
+            cmd.extend(['--output',output,'--metadata-file',str(metadata),'--provenance=mode=min',
+                        '--sbom=true','--cache-to','type=inline',
+                        '--cache-from',f"type=registry,ref={row['repo']}:{row['name']}"])
+        else:
+            cmd.extend(['--tag',ref,'--load','--provenance=false'])
+        command(*cmd,*build_args,family)
+        if publish:
+            digest = json.loads(metadata.read_text())['containerimage.digest']
     if publish:
-        cmd.extend(['--push','--provenance=mode=min','--sbom=true','--cache-to','type=inline',
-                    '--cache-from',f"type=registry,ref={row['repo']}:{row['name']}"])
-    else:
-        cmd.extend(['--load','--provenance=false'])
-    command(*cmd,*build_args,family)
-    if publish:
-        index, digest = manifest(ref)
-        if set(platforms(index)) != {arch}:
-            raise RuntimeError('Wrong platform in staged image')
         ref = row['repo']+'@'+digest
+        index, actual_digest = manifest(ref)
+        native = platforms(index)
+        if actual_digest != digest or set(native) != {arch}:
+            raise RuntimeError('Wrong digest or platform in staged image')
+        check_evidence(row['repo'], index, native[arch])
         # Release jobs run on a disposable native runner. Drop this job's BuildKit
         # container/cache before pulling the image into the runner's Docker daemon.
         command('docker','buildx','rm',os.environ['BUILDER_NAME'])
@@ -107,8 +129,7 @@ def build(row, arch, publish):
             raise RuntimeError('Staged digest changed after verification')
 
 
-def promote(row):
-    check_visibility(row)
+def promote_verified(row):
     tag = release_tag(row)
     sources = []
     expected = {}
@@ -137,6 +158,7 @@ def promote(row):
 if __name__ == '__main__':
     row = json.loads(os.environ['SPEC'])
     if sys.argv[1] == 'promote':
-        promote(row)
+        check_visibility(row)
+        promote_verified(row)
     else:
         build(row, sys.argv[2], sys.argv[1] == 'publish')

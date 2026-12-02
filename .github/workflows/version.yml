@@ -46,6 +46,7 @@ jobs:
       - name: Build and exercise the native proof interface
         env:
           SPEC: ${{ inputs.spec }}
+          BUILDX_GIT_INFO: "false"
           ARCH: ${{ matrix.arch }}
           MODE: ${{ inputs.publish && 'publish' || 'test' }}
           HUB_TOKEN: ${{ inputs.publish && secrets.hub_token || '' }}

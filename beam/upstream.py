@@ -1,6 +1,7 @@
 """Resolve the upstream default branch's successful Linux Beam builds and matching SDK assets."""
 import base64
 import io
+import hashlib
 import json
 import re
 import subprocess
@@ -74,7 +75,10 @@ def matrix():
         artifacts = api(f'{UPSTREAM}/actions/runs/{nightly["id"]}/artifacts')
         a = next((a for a in artifacts['artifacts'] if a['name'] == 'nightly-native-qualification' and not a['expired']), None)
         if a:
-            with zipfile.ZipFile(io.BytesIO(gh(f'{UPSTREAM}/actions/artifacts/{a["id"]}/zip'))) as z:
+            artifact = gh(f'{UPSTREAM}/actions/artifacts/{a["id"]}/zip')
+            if 'sha256:' + hashlib.sha256(artifact).hexdigest() != a.get('digest'):
+                raise ValueError('Upstream nightly artifact digest mismatch')
+            with zipfile.ZipFile(io.BytesIO(artifact)) as z:
                 toolchain = z.read('selection/toolchain.txt').decode().strip()
             if not re.fullmatch(r'leanprover/lean4-nightly:nightly-\d{4}-\d{2}-\d{2}', toolchain):
                 raise ValueError('Invalid nightly selection report')
