@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'scripts'))
 from plan import upstream
-from release import platforms
+from release import platforms, promote_verified
 
 
 class ReleaseTests(unittest.TestCase):
@@ -33,3 +33,23 @@ class ReleaseTests(unittest.TestCase):
             platforms({'manifests':[layer,layer]})
         with self.assertRaises(ValueError):
             platforms({'manifests':[{'platform':{'os':'darwin','architecture':'arm64'}}]})
+
+    def test_promotion_requires_both_architectures(self):
+        row = {'repo':'example/beam', 'name':'lean-4.35.0', 'build':'recipe'}
+        amd64 = {'manifests':[{'platform':{'os':'linux','architecture':'amd64'},'digest':'amd'}]}
+        with patch('release.manifest',side_effect=[(amd64,'candidate'),RuntimeError('missing arm64')]), patch('release.command') as write:
+            with self.assertRaisesRegex(RuntimeError,'missing arm64'):
+                promote_verified(row)
+            write.assert_not_called()
+
+    def test_existing_release_is_immutable(self):
+        row = {'repo':'example/beam', 'name':'lean-4.35.0', 'build':'recipe'}
+        def entry(arch, digest):
+            return {'platform':{'os':'linux','architecture':arch}, 'digest':digest}
+        amd, arm = entry('amd64','amd'), entry('arm64','arm')
+        manifests = [({'manifests':[amd]},'a'), ({'manifests':[arm]},'b'),
+                     ({'manifests':[amd,entry('arm64','unexpected')]},'old')]
+        with patch('release.manifest',side_effect=manifests), patch('release.command') as write:
+            with self.assertRaisesRegex(RuntimeError,'Immutable release'):
+                promote_verified(row)
+            write.assert_not_called()

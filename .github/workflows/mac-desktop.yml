@@ -1,0 +1,28 @@
+name: Docker Desktop proof
+on:
+  schedule:
+    - cron: '13 14 * * 2'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Public Beam tag
+        default: lean-4.35.0
+        required: true
+permissions:
+  contents: read
+jobs:
+  desktop:
+    if: github.ref == 'refs/heads/main' && vars.MAC_DESKTOP_TESTS == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        cpu: [ARM64, X64]
+    runs-on: [self-hosted, macOS, docker-desktop, '${{ matrix.cpu }}']
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - env:
+          TAG: ${{ inputs.tag || 'lean-4.35.0' }}
+        run: scripts/mac-smoke.sh beam "debganguly/lean-beam:$TAG"

@@ -17,7 +17,7 @@ jobs:
   native:
     name: ${{ fromJSON(inputs.spec).name }} / ${{ matrix.arch }}
     if: github.ref == 'refs/heads/main'
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ (fromJSON(inputs.spec).name == 'tauceti' && vars[matrix.large_runner]) || matrix.runner }}
     timeout-minutes: 150
     strategy:
       fail-fast: false
@@ -25,8 +25,10 @@ jobs:
         include:
           - arch: amd64
             runner: ubuntu-24.04
+            large_runner: TAUCETI_AMD64_RUNNER
           - arch: arm64
             runner: ubuntu-24.04-arm
+            large_runner: TAUCETI_ARM64_RUNNER
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
