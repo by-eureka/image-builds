@@ -22,15 +22,24 @@ def successful_run(workflow, branch, commit):
     return next((r for r in runs['workflow_runs'] if r['head_sha'] == commit and r['conclusion'] == 'success'), None)
 
 
+def sdk_assets(release):
+    result = {}
+    for arch, suffix in [('amd64', '-linux.tar.zst'), ('arm64', '-linux_aarch64.tar.zst')]:
+        archives = [a for a in release['assets'] if a['name'].endswith(suffix)]
+        if len(archives) != 1:
+            raise ValueError(f'Expected one Linux {arch} SDK for {release["tag_name"]}')
+        archive = archives[0]
+        digest = archive.get('digest') or ''
+        if not re.fullmatch(r'sha256:[a-f0-9]{64}', digest):
+            raise ValueError(f'Missing published checksum for {archive["name"]}')
+        result[arch] = {'url': archive['browser_download_url'], 'sha': digest[7:]}
+    return result
+
+
 def record(toolchain, beam, evidence):
     repo, version = toolchain.split(':')
-    sdk = api(f'repos/{repo}/releases/tags/{version}')
-    archive, = [a for a in sdk['assets'] if a['name'].endswith('-linux.tar.zst')]
-    digest = archive.get('digest') or ''
-    if not re.fullmatch(r'sha256:[a-f0-9]{64}', digest):
-        raise ValueError(f'No published sha256 for {toolchain}')
-    return dict(toolchain=toolchain, beam=beam, ci=evidence, sdk_url=archive['browser_download_url'],
-                sdk_sha=digest.removeprefix('sha256:'), mathlib=None)
+    return dict(toolchain=toolchain, beam=beam, ci=evidence, mathlib=None,
+                sdks=sdk_assets(api(f'repos/{repo}/releases/tags/{version}')))
 
 
 def matrix():

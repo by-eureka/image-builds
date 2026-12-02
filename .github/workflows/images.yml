@@ -1,0 +1,55 @@
+name: Daily proof images
+on:
+  schedule:
+    - cron: '37 9 * * *'
+  workflow_dispatch:
+    inputs:
+      family:
+        type: choice
+        options: [beam, engine]
+        default: beam
+      selection:
+        description: Version tag, Engine environment, or all
+        default: all
+        required: true
+      publish:
+        description: Publish verified images to Docker Hub
+        type: boolean
+        default: false
+permissions:
+  contents: read
+  actions: read
+concurrency:
+  group: image-release
+  cancel-in-progress: false
+jobs:
+  plan:
+    if: github.ref == 'refs/heads/main' && (github.event_name != 'schedule' || vars.DAILY_PUBLISH == 'true')
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FAMILY: ${{ inputs.family || 'beam' }}
+          SELECTION: ${{ inputs.selection || 'all' }}
+        run: |
+          python3 scripts/plan.py "$FAMILY" "$SELECTION" > "$RUNNER_TEMP/matrix.json"
+          jq -r '.include[].spec | [.family,.name,.source,.build] | @tsv' "$RUNNER_TEMP/matrix.json" >> "$GITHUB_STEP_SUMMARY"
+          echo "matrix=$(cat "$RUNNER_TEMP/matrix.json")" >> "$GITHUB_OUTPUT"
+  version:
+    needs: plan
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    uses: ./.github/workflows/version.yml
+    with:
+      spec: ${{ toJSON(matrix.spec) }}
+      publish: ${{ github.event_name == 'schedule' || inputs.publish == true }}
+    secrets:
+      hub_token: ${{ secrets.DOCKERHUB_TOKEN }}

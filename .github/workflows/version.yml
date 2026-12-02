@@ -1,0 +1,65 @@
+name: Native image build and promotion
+on:
+  workflow_call:
+    inputs:
+      spec:
+        required: true
+        type: string
+      publish:
+        required: true
+        type: boolean
+    secrets:
+      hub_token:
+        required: false
+permissions:
+  contents: read
+jobs:
+  native:
+    name: ${{ fromJSON(inputs.spec).name }} / ${{ matrix.arch }}
+    if: github.ref == 'refs/heads/main'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - if: inputs.publish
+        env:
+          HUB_TOKEN: ${{ secrets.hub_token }}
+        run: |
+          test -n "$HUB_TOKEN" || { echo 'Missing DOCKERHUB_TOKEN' >&2; exit 1; }
+          printf '%s' "$HUB_TOKEN" | docker login --username debganguly --password-stdin
+          docker buildx create --use --driver docker-container
+      - name: Build and exercise the native proof interface
+        env:
+          SPEC: ${{ inputs.spec }}
+          ARCH: ${{ matrix.arch }}
+          MODE: ${{ inputs.publish && 'publish' || 'test' }}
+          HUB_TOKEN: ${{ inputs.publish && secrets.hub_token || '' }}
+        run: |
+          df -h /
+          python3 scripts/release.py "$MODE" "$ARCH"
+  promote:
+    if: inputs.publish && github.ref == 'refs/heads/main'
+    needs: native
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Verify native digests and update this version's pull tag
+        env:
+          SPEC: ${{ inputs.spec }}
+          HUB_TOKEN: ${{ secrets.hub_token }}
+        run: |
+          printf '%s' "$HUB_TOKEN" | docker login --username debganguly --password-stdin
+          python3 scripts/release.py promote
