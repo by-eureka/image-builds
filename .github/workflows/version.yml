@@ -18,6 +18,9 @@ jobs:
     name: ${{ fromJSON(inputs.spec).name }} / ${{ matrix.arch }}
     if: github.ref == 'refs/heads/main'
     runs-on: ${{ (fromJSON(inputs.spec).name == 'tauceti' && vars[matrix.large_runner]) || matrix.runner }}
+    outputs:
+      amd64_digest: ${{ steps.qualify.outputs.amd64_digest }}
+      arm64_digest: ${{ steps.qualify.outputs.arm64_digest }}
     timeout-minutes: 150
     strategy:
       fail-fast: false
@@ -46,6 +49,7 @@ jobs:
           printf '%s' "$HUB_TOKEN" | docker login --username debganguly --password-stdin
           echo "BUILDER_NAME=$(docker buildx create --use --driver docker-container)" >> "$GITHUB_ENV"
       - name: Build and exercise the native proof interface
+        id: qualify
         env:
           SPEC: ${{ inputs.spec }}
           BUILDX_GIT_INFO: "false"
@@ -66,6 +70,8 @@ jobs:
           persist-credentials: false
       - name: Verify native digests and update this version's pull tag
         env:
+          AMD64_DIGEST: ${{ needs.native.outputs.amd64_digest }}
+          ARM64_DIGEST: ${{ needs.native.outputs.arm64_digest }}
           SPEC: ${{ inputs.spec }}
           HUB_TOKEN: ${{ secrets.hub_token }}
         run: |

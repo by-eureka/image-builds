@@ -8,6 +8,9 @@ from plan import upstream
 from release import platforms, promote_verified
 
 
+NATIVE = {'amd64': 'sha256:' + 'a' * 64, 'arm64': 'sha256:' + 'b' * 64}
+
+
 class ReleaseTests(unittest.TestCase):
     def test_separate_sdk_checksums(self):
         assets = [{'name':'lean-'+os+'.tar.zst','digest':'sha256:'+key*64,'browser_download_url':os}
@@ -37,9 +40,9 @@ class ReleaseTests(unittest.TestCase):
     def test_promotion_requires_both_architectures(self):
         row = {'repo':'example/beam', 'name':'lean-4.35.0', 'build':'recipe'}
         amd64 = {'manifests':[{'platform':{'os':'linux','architecture':'amd64'},'digest':'amd'}]}
-        with patch('release.manifest',side_effect=[(amd64,'candidate'),RuntimeError('missing arm64')]), patch('release.command') as write:
+        with patch('release.manifest',side_effect=[(amd64,NATIVE['amd64']),RuntimeError('missing arm64')]), patch('release.command') as write:
             with self.assertRaisesRegex(RuntimeError,'missing arm64'):
-                promote_verified(row)
+                promote_verified(row, NATIVE)
             write.assert_not_called()
 
     def test_existing_release_is_immutable(self):
@@ -47,9 +50,9 @@ class ReleaseTests(unittest.TestCase):
         def entry(arch, digest):
             return {'platform':{'os':'linux','architecture':arch}, 'digest':digest}
         amd, arm = entry('amd64','amd'), entry('arm64','arm')
-        manifests = [({'manifests':[amd]},'a'), ({'manifests':[arm]},'b'),
+        manifests = [({'manifests':[amd]},NATIVE['amd64']), ({'manifests':[arm]},NATIVE['arm64']),
                      ({'manifests':[amd,entry('arm64','unexpected')]},'old')]
         with patch('release.manifest',side_effect=manifests), patch('release.command') as write:
             with self.assertRaisesRegex(RuntimeError,'Immutable release'):
-                promote_verified(row)
+                promote_verified(row, NATIVE)
             write.assert_not_called()

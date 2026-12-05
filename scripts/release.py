@@ -4,6 +4,8 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
+from operator import itemgetter
 import subprocess
 import sys
 import tempfile
@@ -130,24 +132,31 @@ def build(row, arch, publish):
             command('docker','buildx','imagetools','create','-t',verified,ref)
         if manifest(verified)[1] != digest:
             raise RuntimeError('Staged digest changed after verification')
+        if output := os.environ.get('GITHUB_OUTPUT'):
+            with open(output, 'a') as stream:
+                stream.write(f'{arch}_digest={digest}\n')
 
 
-def promote_verified(row):
+def promote_verified(row, qualified):
     tag = release_tag(row)
     sources = []
-    expected = {}
+    expected = []
     for arch in ARCHES:
-        index, digest = manifest(tag+'-'+arch)
-        native = platforms(index)
-        if set(native) != {arch}:
+        digest = qualified.get(arch, '')
+        if not re.fullmatch(r'sha256:[0-9a-f]{64}', digest):
+            raise ValueError(f'Missing or invalid qualified {arch} digest')
+        ref = row['repo']+'@'+digest
+        index, actual = manifest(ref)
+        if actual != digest or set(platforms(index)) != {arch}:
             raise ValueError(f'Missing proof-tested {arch} image')
-        expected.update(native)
-        sources.append(row['repo']+'@'+digest)
+        expected.extend(index['manifests'])
+        sources.append(ref)
     index, digest = manifest(tag, True)
     if index is None:
         command('docker','buildx','imagetools','create','-t',tag,*sources)
         index, digest = manifest(tag)
-    if platforms(index) != expected:
+    by_digest = itemgetter('digest')
+    if sorted(index.get('manifests', []), key=by_digest) != sorted(expected, key=by_digest):
         raise RuntimeError('Immutable release differs from proven native images')
     alias = f"{row['repo']}:{row['name']}"
     if manifest(alias,True)[1] != digest:
@@ -162,6 +171,6 @@ if __name__ == '__main__':
     row = json.loads(os.environ['SPEC'])
     if sys.argv[1] == 'promote':
         check_visibility(row)
-        promote_verified(row)
+        promote_verified(row, {arch: os.environ.get(arch.upper()+'_DIGEST', '') for arch in ARCHES})
     else:
         build(row, sys.argv[2], sys.argv[1] == 'publish')

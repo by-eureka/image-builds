@@ -23,6 +23,9 @@ SBOM = 'https://spdx.dev/Document'
 PROVENANCE = 'https://slsa.dev/provenance/v1'
 
 
+QUALIFIED = {arch: 'sha256:' + (char * 64) for arch, char in [('amd64', 'a'), ('arm64', 'b')]}
+
+
 def image(arch):
     return {'platform': {'os': 'linux', 'architecture': arch}, 'digest': 'native-' + arch}
 
@@ -47,7 +50,7 @@ class NativeRetry(unittest.TestCase):
         self.pinned = ROW['repo'] + '@index-arm64'
         self.entries = {self.qualified: (self.index, 'index-arm64'), self.pinned: (self.index, 'index-arm64'),
                         ROW['repo'] + '@evidence': (self.evidence, 'evidence')}
-        stack.enter_context(patch.dict(os.environ, BUILDER_NAME='temporary-builder'))
+        stack.enter_context(patch.dict(os.environ, BUILDER_NAME='temporary-builder', GITHUB_OUTPUT=''))
         stack.enter_context(patch('release.platform.machine', return_value='aarch64'))
         stack.enter_context(patch('release.check_visibility'))
         stack.enter_context(patch('release.manifest', side_effect=lambda ref, missing_ok=False: self.entries[ref]))
@@ -69,6 +72,17 @@ class NativeRetry(unittest.TestCase):
                     release.build(ROW, 'arm64', publish=True)
                 self.prove.assert_not_called()
                 self.commands.assert_not_called()
+
+    def test_successful_native_retry_passes_its_digest_to_the_matrix(self):
+        with tempfile.TemporaryDirectory() as root:
+            output = Path(root) / 'output'
+            with patch.dict(os.environ, GITHUB_OUTPUT=str(output)):
+                release.build(ROW, 'arm64', publish=True)
+                self.assertEqual(output.read_text(), 'arm64_digest=index-arm64\n')
+                self.prove.side_effect = RuntimeError('rejected')
+                with self.assertRaisesRegex(RuntimeError, 'rejected'):
+                    release.build(ROW, 'arm64', publish=True)
+                self.assertEqual(output.read_text(), 'arm64_digest=index-arm64\n')
 
     def test_retry_propagates_a_failed_proof_and_does_not_change_a_tag(self):
         self.prove.side_effect = RuntimeError('proof rejected')
@@ -109,7 +123,7 @@ class Promotion(unittest.TestCase):
         root = stack.enter_context(tempfile.TemporaryDirectory())
         self.summary = Path(root) / 'summary'
         stack.enter_context(patch.dict(os.environ, GITHUB_STEP_SUMMARY=str(self.summary)))
-        self.entries = {TAG + '-' + arch: ({'manifests': [image(arch)]}, 'index-' + arch)
+        self.entries = {ROW['repo'] + '@' + QUALIFIED[arch]: ({'manifests': [image(arch)]}, QUALIFIED[arch])
                         for arch in release.ARCHES}
         self.pair = ({'manifests': [image('amd64'), image('arm64')]}, 'index-pair')
         self.writes = []
@@ -127,25 +141,41 @@ class Promotion(unittest.TestCase):
         stack.enter_context(patch('release.command', side_effect=create))
 
     def test_platform_mismatch_stops_before_creating_the_release_index(self):
-        self.entries[TAG + '-amd64'] = self.entries[TAG + '-arm64']
+        self.entries[ROW['repo'] + '@' + QUALIFIED['amd64']] = ({'manifests': [image('arm64')]}, QUALIFIED['amd64'])
         with self.assertRaisesRegex(ValueError, 'Missing proof-tested amd64'):
-            release.promote_verified(ROW)
+            release.promote_verified(ROW, QUALIFIED)
+        self.assertEqual(self.writes, [])
+        self.assertFalse(self.summary.exists())
+
+    def test_absent_or_invalid_job_outputs_stop_before_any_write(self):
+        for bad in ({}, dict(QUALIFIED, arm64=''), dict(QUALIFIED, amd64=TAG)):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, 'qualified .* digest'):
+                release.promote_verified(ROW, bad)
+            self.assertEqual(self.writes, [])
+            self.assertFalse(self.summary.exists())
+
+    def test_existing_release_cannot_drop_evidence_from_a_qualified_index(self):
+        native_index, _ = self.entries[ROW['repo'] + '@' + QUALIFIED['arm64']]
+        native_index['manifests'].append(attestation('native-arm64'))
+        self.entries[TAG] = self.pair
+        with self.assertRaisesRegex(RuntimeError, 'Immutable release'):
+            release.promote_verified(ROW, QUALIFIED)
         self.assertEqual(self.writes, [])
         self.assertFalse(self.summary.exists())
 
     def test_promote_exact_digests_and_retry_without_writes(self):
-        release.promote_verified(ROW)
-        expected_writes = [(TAG, ['example/beam@index-amd64', 'example/beam@index-arm64']),
+        release.promote_verified(ROW, QUALIFIED)
+        expected_writes = [(TAG, [ROW['repo'] + '@' + QUALIFIED[arch] for arch in release.ARCHES]),
                            (ALIAS, ['example/beam@index-pair'])]
         self.assertEqual(self.writes, expected_writes)
         self.assertIn('example/beam@index-pair', self.summary.read_text())
-        release.promote_verified(ROW)
+        release.promote_verified(ROW, QUALIFIED)
         self.assertEqual(self.writes, expected_writes)
 
     def test_restart_after_the_immutable_index_only_advances_the_alias(self):
         self.entries[TAG] = self.pair
         self.entries[ALIAS] = ({}, 'previous-release')
-        release.promote_verified(ROW)
+        release.promote_verified(ROW, QUALIFIED)
         self.assertEqual(self.writes, [(ALIAS, ['example/beam@index-pair'])])
 
     def test_failed_alias_readback_does_not_record_a_successful_release(self):
@@ -153,7 +183,7 @@ class Promotion(unittest.TestCase):
         self.entries[ALIAS] = ({}, 'previous-release')
         with patch('release.command'):
             with self.assertRaisesRegex(RuntimeError, 'Pull tag digest verification failed'):
-                release.promote_verified(ROW)
+                release.promote_verified(ROW, QUALIFIED)
         self.assertFalse(self.summary.exists())
 
 
@@ -209,12 +239,12 @@ class ReleaseCommands(unittest.TestCase):
         script = str(Path(release.__file__))
         hub = [io.BytesIO(b'{"access_token":"fixture"}'), io.BytesIO(b'{"is_private":false}')]
         index = json.dumps({'manifests': [image('arm64')]}).encode()
-        with patch.dict(os.environ, SPEC=json.dumps(row), HUB_TOKEN='unit-test'), patch.object(sys, 'argv', [script, 'promote']), \
+        with patch.dict(os.environ, SPEC=json.dumps(row), HUB_TOKEN='unit-test', AMD64_DIGEST='sha256:' + hashlib.sha256(index).hexdigest()), patch.object(sys, 'argv', [script, 'promote']), \
              patch('urllib.request.urlopen', side_effect=hub), patch('subprocess.run', return_value=subprocess.CompletedProcess([], 0, index, b'')) as docker:
             with self.assertRaisesRegex(ValueError, 'Missing proof-tested amd64'):
                 runpy.run_path(script, run_name='__main__')
         self.assertEqual(docker.call_count, 1)
-        self.assertEqual(docker.call_args.args[0], ['docker', 'buildx', 'imagetools', 'inspect', '--raw', release.release_tag(row) + '-amd64'])
+        self.assertEqual(docker.call_args.args[0], ['docker', 'buildx', 'imagetools', 'inspect', '--raw', row['repo'] + '@sha256:' + hashlib.sha256(index).hexdigest()])
 
     def test_verify_cli_builds_and_proves_the_local_engine_on_its_native_platform(self):
         row = dict(ROW, family='engine', args={'TOOLCHAIN': 'test'}, sdks={'arm64': {'url': 'sdk-url', 'sha': 'sdk-sha'}})
@@ -265,7 +295,7 @@ class ReleaseCommands(unittest.TestCase):
             self.assertEqual((reference, family, name), (ref, 'beam', 'lean'))
             order.append('proof')
 
-        with patch.dict(os.environ, BUILDER_NAME='temporary-builder'), patch('release.platform.machine', return_value='aarch64'), \
+        with patch.dict(os.environ, BUILDER_NAME='temporary-builder', GITHUB_OUTPUT=''), patch('release.platform.machine', return_value='aarch64'), \
              patch('release.check_visibility'), patch('release.manifest', side_effect=lambda ref, missing_ok=False: entries[ref]), \
              patch('release.command', side_effect=docker), patch('release.subprocess.check_output', return_value='linux/arm64'), \
              patch('release.verify', side_effect=prove):
