@@ -24,7 +24,7 @@ For either family, the [planner](../scripts/plan.py) combines the inputs, SDK di
 2. For publication, the repository's `DOCKERHUB_TOKEN` secret must grant the publisher read/write access to the intended Docker Hub repository. Rotate expiring credentials in Docker Hub and update the secret. Before pushing, the release code checks the destination and visibility: public for Beam, private for Engine.
 3. Run **publish** for the same selection. Each platform candidate is uploaded by digest with provenance and an SBOM, pulled back and proof-tested. Promotion checks the native digests, assembles the release index and points the version alias to it. The summary records the source and index digest. Save this digest for deployments and rollback. [Native build and promotion](../.github/workflows/version.yml)
 
-Each version advances independently. If a platform fails, inspect that job and dispatch the single version again after the failure is resolved. The previous alias remains usable until promotion. For a space-constrained TauCeti build, set `TAUCETI_AMD64_RUNNER` or `TAUCETI_ARM64_RUNNER` to the appropriate available runner label.
+Each version advances independently. If a platform fails, inspect that job and dispatch the single version again after the failure is resolved. On a retry, each available native image is pulled by its saved digest. The job checks its platform, SBOM and provenance, repeats the proof check and confirms the staging tag still resolves to that digest. The previous alias remains usable until promotion. For a space-constrained TauCeti build, set `TAUCETI_AMD64_RUNNER` or `TAUCETI_ARM64_RUNNER` to the appropriate available runner label.
 
 ## Schedule and pause publication
 
