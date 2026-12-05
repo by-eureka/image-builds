@@ -48,7 +48,7 @@ jobs:
           "$py" -m pip install coverage==7.13.4
           "$py" -m coverage run -m unittest discover -s tests
           "$py" -m coverage report
-          "$py" -m coverage report --include=scripts/pending.py,scripts/release.py --fail-under=100
+          "$py" -m coverage report --include=scripts/plan.py,scripts/pending.py,scripts/release.py --fail-under=100
           "$py" -m coverage json -o unit-coverage.json
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
