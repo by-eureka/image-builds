@@ -13,6 +13,8 @@ python3 -m unittest discover -s tests
 
 PRs run the tooling suite on Intel and ARM Linux and macOS. Changes to recipes, release scripts or the native verification workflows also run a Beam and an Engine canary on both Linux architectures. For a specific version, follow [Plan one version](docs/releases.md#plan-one-version). [Build system checks](.github/workflows/check.yml) · [PR proof checks](.github/workflows/pr-proof.yml)
 
+The `unit-coverage` job publishes a per-file statement and branch report for the Python build tooling and requires full coverage of `scripts/pending.py`. The native canaries exercise the built images separately.
+
 ## Update the right source
 
 | Change | Source |

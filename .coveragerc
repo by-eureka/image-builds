@@ -1,0 +1,12 @@
+[run]
+branch = True
+relative_files = True
+source =
+    beam
+    engine/docker
+    scripts
+
+[report]
+include_namespace_packages = True
+show_missing = True
+precision = 2
