@@ -13,7 +13,7 @@ python3 -m unittest discover -s tests
 
 PRs run the tooling suite on Intel and ARM Linux and macOS. Changes to recipes, release scripts or the native verification workflows also run a Beam and an Engine canary on both Linux architectures. For a specific version, follow [Plan one version](docs/releases.md#plan-one-version). [Build system checks](.github/workflows/check.yml) · [PR proof checks](.github/workflows/pr-proof.yml)
 
-The `unit-coverage` job publishes a per-file statement and branch report for the Python build tooling. It requires full coverage of the release plan, pending builds and promotion in `scripts/plan.py`, `scripts/pending.py` and `scripts/release.py`. The native canaries exercise the built images separately.
+The `unit-coverage` job publishes a per-file statement and branch report for the Python build tooling. It requires full coverage for Beam qualification in `beam/upstream.py` and for release planning, pending builds and promotion in `scripts/plan.py`, `scripts/pending.py` and `scripts/release.py`. The native canaries exercise the built images separately.
 
 With Docker running, use `python3 tests/integration/registry.py` to test promotion and rollback. It starts a disposable loopback registry, moves a staging tag between qualification and promotion, checks both platform digests and their attached evidence, and restores the previous release by digest. The x64 Linux PR job runs the same check.
 

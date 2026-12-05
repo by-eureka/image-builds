@@ -13,14 +13,16 @@ UPSTREAM = 'repos/leanprover/lean-beam'
 
 
 def gh(path):
-    for attempt in range(3):
+    delays = iter((1, 2))
+    while True:
         try:
             return subprocess.check_output(['gh', 'api', path], stderr=subprocess.PIPE)
         except subprocess.CalledProcessError as error:
             sys.stderr.buffer.write(error.stderr)
-            if attempt == 2 or not re.search(rb'\bHTTP (?:502|503|504)\b', error.stderr):
+            delay = next(delays, None)
+            if delay is None or not re.search(rb'\bHTTP (?:502|503|504)\b', error.stderr):
                 raise
-            time.sleep(2 ** attempt)
+            time.sleep(delay)
 
 
 def api(path):
