@@ -9,27 +9,40 @@ concurrency:
   group: pr-proof-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      specs: ${{ steps.canaries.outputs.specs }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Select one pinned canary per family for both architectures
+        id: canaries
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 scripts/plan.py all canary > "$RUNNER_TEMP/canaries.json"
+          specs=$(jq -ce '[.include[].spec] | select((map(.family) | sort) == ["beam","engine"])' "$RUNNER_TEMP/canaries.json")
+          echo "specs=$specs" >> "$GITHUB_OUTPUT"
   native-proof:
+    needs: plan
+    name: native-proof (${{ matrix.spec.family }}, ${{ matrix.runner }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 100
     strategy:
       fail-fast: false
       matrix:
-        family: [beam, engine]
+        spec: ${{ fromJSON(needs.plan.outputs.specs) }}
         runner: [ubuntu-24.04, ubuntu-24.04-arm]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Select a pinned Mathlib canary
-        env:
-          GH_TOKEN: ${{ github.token }}
-          FAMILY: ${{ matrix.family }}
-        run: |
-          python3 scripts/plan.py "$FAMILY" canary | jq -ce '.include[0].spec' > "$RUNNER_TEMP/canary.json"
       - name: Verify native proofs
+        env:
+          SPEC: ${{ toJSON(matrix.spec) }}
         run: |
           sudo rm -rf /usr/local/lib/android/sdk /usr/share/dotnet /opt/ghc
-          export SPEC
-          SPEC=$(cat "$RUNNER_TEMP/canary.json")
           python3 scripts/release.py test "$(docker version --format '{{.Server.Arch}}')"

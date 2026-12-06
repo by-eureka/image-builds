@@ -2,12 +2,38 @@
 import argparse
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from beam.smoke import smoke as beam_smoke
+
+
+def verify_engine(command, imports, name, timeout):
+    theorem = imports + '\ntheorem eureka_smoke_add : 1 + 1 = 2 := '
+    statement = theorem + 'sorry'
+    complete = theorem + 'by decide'
+    cases = [
+        ('valid', 'check', {'content': complete}, True),
+        ('invalid', 'check', {'content': imports + '\nexample : 1 + 1 = 3 := by decide'}, False),
+        ('verified', 'verify_proof', {'formal_statement': statement, 'content': complete}, True),
+        ('placeholder', 'verify_proof', {'formal_statement': statement, 'content': statement}, False),
+        ('changed', 'verify_proof', {'formal_statement': statement,
+                                    'content': imports + '\ntheorem eureka_smoke_add : True := trivial'}, False),
+    ]
+    requests = ''.join(json.dumps({'id': key, 'tool': tool, 'args': args}) + '\n'
+                       for key, tool, args, _ in cases)
+    output = subprocess.check_output(command, input=requests, text=True, timeout=timeout)
+    ready, *responses = map(json.loads, output.splitlines())
+    if ready.get('event') != 'ready' or (name and ready.get('environment') != name):
+        raise ValueError(f'Unexpected Engine greeting: {ready}')
+    if len(responses) != len(cases):
+        raise ValueError(f'Expected {len(cases)} Engine responses, received {len(responses)}')
+    for (key, _, _, expected), response in zip(cases, responses):
+        if response.get('id') != key or response.get('result', {}).get('okay') is not expected:
+            raise ValueError(f'Unexpected Engine proof result for {key}: {response}')
 
 
 def verify(image, family, name=None):
@@ -21,20 +47,16 @@ def verify(image, family, name=None):
                 args = [*flags,'--mount',f'type=bind,source={proof},target=/opt/beam-project/Mounted.lean,readonly',
                         image,'lake','env','lean','Mounted.lean']
                 result = subprocess.run(args, capture_output=True, text=True, timeout=120)
-                if (result.returncode == 0) != accepted or (not accepted and 'error:' not in result.stdout + result.stderr):
+                if accepted:
+                    passed = result.returncode == 0
+                else:
+                    diagnostic = re.search(r'(?:^|/)Mounted\.lean:\d+:\d+: error:', result.stdout + result.stderr, re.MULTILINE)
+                    passed = result.returncode == 1 and diagnostic is not None
+                if not passed:
                     raise RuntimeError(f'Mounted proof returned {result.returncode}: {result.stdout} {result.stderr}')
     else:
         source = subprocess.check_output([*flags,'--entrypoint','cat',image,'/project/.engine-imports'], text=True).strip()
-        data = ''.join(json.dumps({'id':i,'tool':'check','args':{'content':source+'\nexample : '+prop+' := by decide'}})+'\n'
-                       for i, prop in [('valid','1 + 1 = 2'),('invalid','1 + 1 = 3')])
-        timeout = 1200 if name == 'tauceti' else 480
-        lines = subprocess.check_output([*flags,image], input=data, text=True, timeout=timeout).splitlines()
-        ready, good, bad = map(json.loads, lines)
-        if ready.get('event') != 'ready' or (name and ready.get('environment') != name):
-            raise ValueError(f'Unexpected Engine greeting: {ready}')
-        for response, key, valid in [(good,'valid',True),(bad,'invalid',False)]:
-            if response.get('id') != key or response.get('result',{}).get('okay') is not valid:
-                raise ValueError(f'Unexpected Engine proof result: {response}')
+        verify_engine([*flags, image], source, name, timeout=1200 if name == 'tauceti' else 480)
     print('Offline proof checks passed for', image, flush=True)
 
 

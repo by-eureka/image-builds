@@ -5,7 +5,7 @@ FROM ${BASE} AS toolchain
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates git curl libc6-dev libgmp10 libuv1t64 zstd tzdata procps && rm -rf /var/lib/apt/lists/*
 ARG SDK_URL
 ARG SDK_SHA
-RUN curl -fsSL --retry 4 "$SDK_URL" -o /tmp/lean.tar.zst && echo "$SDK_SHA  /tmp/lean.tar.zst" | sha256sum -c - && mkdir /opt/lean && tar --zstd -xf /tmp/lean.tar.zst --strip-components=1 -C /opt/lean && rm /tmp/lean.tar.zst
+RUN curl -fsSL --retry 4 --retry-all-errors "$SDK_URL" -o /tmp/lean.tar.zst && echo "$SDK_SHA  /tmp/lean.tar.zst" | sha256sum -c - && mkdir /opt/lean && tar --zstd -xf /tmp/lean.tar.zst --strip-components=1 -C /opt/lean && rm /tmp/lean.tar.zst
 ENV PATH="/opt/lean/bin:${PATH}" ELAN_HOME=/opt/elan
 
 FROM toolchain AS payload

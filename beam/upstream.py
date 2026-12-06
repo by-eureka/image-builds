@@ -5,13 +5,24 @@ import hashlib
 import json
 import re
 import subprocess
+import sys
+import time
 import zipfile
 
 UPSTREAM = 'repos/leanprover/lean-beam'
 
 
 def gh(path):
-    return subprocess.check_output(['gh', 'api', path])
+    delays = iter((1, 2))
+    while True:
+        try:
+            return subprocess.check_output(['gh', 'api', path], stderr=subprocess.PIPE)
+        except subprocess.CalledProcessError as error:
+            sys.stderr.buffer.write(error.stderr)
+            delay = next(delays, None)
+            if delay is None or not re.search(rb'\bHTTP (?:502|503|504)\b', error.stderr):
+                raise
+            time.sleep(delay)
 
 
 def api(path):

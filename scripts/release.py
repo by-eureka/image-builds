@@ -4,6 +4,8 @@ import json
 import os
 from pathlib import Path
 import platform
+import re
+from operator import itemgetter
 import subprocess
 import sys
 import tempfile
@@ -76,22 +78,9 @@ def release_tag(row):
     return f"{row['repo']}:{row['name']}-build-{row['build']}"
 
 
-def build(row, arch, publish):
-    if {'aarch64':'arm64','x86_64':'amd64'}.get(platform.machine()) != arch:
-        raise RuntimeError(f'Requires a native {arch} runner')
-    dest = release_tag(row)
-    verified = dest+'-'+arch
+def build_image(row, arch, publish):
     family = row['family']
     ref = f'local/{family}:proof-test'
-    if publish:
-        check_visibility(row)
-        old, digest = manifest(verified, True)
-        if old is not None:
-            if set(platforms(old)) != {arch}:
-                raise ValueError(f'Unexpected existing platform in {verified}')
-            print('Reusing native proof-tested release',verified,digest)
-            return
-
     args = dict(row['args'], SDK_URL=row['sdks'][arch]['url'], SDK_SHA=row['sdks'][arch]['sha'])
     build_args = [part for key, val in args.items() for part in ['--build-arg', key+'='+val]]
     cmd = ['docker','buildx','build','--platform','linux/'+arch,
@@ -107,7 +96,22 @@ def build(row, arch, publish):
             cmd.extend(['--tag',ref,'--load','--provenance=false'])
         command(*cmd,*build_args,family)
         if publish:
-            digest = json.loads(metadata.read_text())['containerimage.digest']
+            return json.loads(metadata.read_text())['containerimage.digest']
+
+
+def build(row, arch, publish):
+    if {'aarch64':'arm64','x86_64':'amd64'}.get(platform.machine()) != arch:
+        raise RuntimeError(f'Requires a native {arch} runner')
+    family = row['family']
+    verified = release_tag(row)+'-'+arch
+    digest = None
+    if publish:
+        check_visibility(row)
+        _, digest = manifest(verified, missing_ok=True)
+    reused = digest is not None
+    if not reused:
+        digest = build_image(row, arch, publish)
+    ref = f'local/{family}:proof-test'
     if publish:
         ref = row['repo']+'@'+digest
         index, actual_digest = manifest(ref)
@@ -124,27 +128,35 @@ def build(row, arch, publish):
         raise RuntimeError(f'Expected native {arch}, got {got}')
     verify(ref, family, row['name'])
     if publish:
-        command('docker','buildx','imagetools','create','-t',verified,ref)
+        if not reused:
+            command('docker','buildx','imagetools','create','-t',verified,ref)
         if manifest(verified)[1] != digest:
             raise RuntimeError('Staged digest changed after verification')
+        if output := os.environ.get('GITHUB_OUTPUT'):
+            with open(output, 'a') as stream:
+                stream.write(f'{arch}_digest={digest}\n')
 
 
-def promote_verified(row):
+def promote_verified(row, qualified):
     tag = release_tag(row)
     sources = []
-    expected = {}
+    expected = []
     for arch in ARCHES:
-        index, digest = manifest(tag+'-'+arch)
-        native = platforms(index)
-        if set(native) != {arch}:
+        digest = qualified.get(arch, '')
+        if not re.fullmatch(r'sha256:[0-9a-f]{64}', digest):
+            raise ValueError(f'Missing or invalid qualified {arch} digest')
+        ref = row['repo']+'@'+digest
+        index, actual = manifest(ref)
+        if actual != digest or set(platforms(index)) != {arch}:
             raise ValueError(f'Missing proof-tested {arch} image')
-        expected.update(native)
-        sources.append(row['repo']+'@'+digest)
+        expected.extend(index['manifests'])
+        sources.append(ref)
     index, digest = manifest(tag, True)
     if index is None:
         command('docker','buildx','imagetools','create','-t',tag,*sources)
         index, digest = manifest(tag)
-    if platforms(index) != expected:
+    by_digest = itemgetter('digest')
+    if sorted(index.get('manifests', []), key=by_digest) != sorted(expected, key=by_digest):
         raise RuntimeError('Immutable release differs from proven native images')
     alias = f"{row['repo']}:{row['name']}"
     if manifest(alias,True)[1] != digest:
@@ -159,6 +171,6 @@ if __name__ == '__main__':
     row = json.loads(os.environ['SPEC'])
     if sys.argv[1] == 'promote':
         check_visibility(row)
-        promote_verified(row)
+        promote_verified(row, {arch: os.environ.get(arch.upper()+'_DIGEST', '') for arch in ARCHES})
     else:
         build(row, sys.argv[2], sys.argv[1] == 'publish')

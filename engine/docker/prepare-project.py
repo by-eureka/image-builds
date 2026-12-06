@@ -79,7 +79,10 @@ def main():
         # lakefile, often with `warningAsError`); the `longFile` one rejects a root this big.
         # It is Mathlib's option, so set it only when Mathlib is a dependency.
         manifest = project / "lake-manifest.json"
-        has_mathlib = manifest.exists() and '"name": "mathlib"' in manifest.read_text()
+        package = json.loads(manifest.read_text()) if manifest.exists() else {}
+        has_mathlib = package.get("name") == "mathlib" or any(
+            dep.get("name") == "mathlib" for dep in package.get("packages", [])
+        )
 
         def write_umbrella(keep):
             text = "".join(f"import {m}\n" for m in keep)
@@ -158,6 +161,8 @@ def main():
                 sys.exit("the umbrella probe failed for a reason other than a name clash")
             bad, decl, other = m.groups()
             drop = dependents(bad) & set(keep)
+            if not drop:
+                sys.exit(f"cannot resolve the clash in {bad}: no remaining {a.umbrella} module can be removed")
             excluded.append({"module": bad, "declaration": decl, "conflicts_with": other,
                              "dependents": sorted(drop - {bad})})
             keep = [k for k in keep if k not in drop]

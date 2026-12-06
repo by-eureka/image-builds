@@ -18,7 +18,7 @@ def render(planned):
         if spec['family'] != 'beam':
             continue
         alias = spec['name']
-        if not re.fullmatch(r'(?:lean-[0-9.]+(?:-rc[0-9]+)?|nightly-\d{4}-\d{2}-\d{2})', alias):
+        if not re.fullmatch(r'(?:lean-[0-9]+\.[0-9]+\.[0-9]+(?:-rc[0-9]+)?|nightly-\d{4}-\d{2}-\d{2})', alias):
             raise ValueError('Invalid Beam pull tag')
         index, digest = manifest(repo+':'+alias, missing_ok=True)
         if index is None:
