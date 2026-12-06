@@ -73,7 +73,7 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y elan
           elan toolchain install "$ELAN_TOOLCHAIN"
-      - name: Compile the selected compatibility module and exercise five proof verdicts
+      - name: Compile the selected compatibility module and check proof outcomes
         working-directory: engine/lean
         run: |
           variant=$(python3 ../docker/compat-variant.py "$LEAN_VERSION")
