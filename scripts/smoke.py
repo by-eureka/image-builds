@@ -2,6 +2,7 @@
 import argparse
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -46,7 +47,12 @@ def verify(image, family, name=None):
                 args = [*flags,'--mount',f'type=bind,source={proof},target=/opt/beam-project/Mounted.lean,readonly',
                         image,'lake','env','lean','Mounted.lean']
                 result = subprocess.run(args, capture_output=True, text=True, timeout=120)
-                if (result.returncode == 0) != accepted or (not accepted and 'error:' not in result.stdout + result.stderr):
+                if accepted:
+                    passed = result.returncode == 0
+                else:
+                    diagnostic = re.search(r'(?:^|/)Mounted\.lean:\d+:\d+: error:', result.stdout + result.stderr, re.MULTILINE)
+                    passed = result.returncode == 1 and diagnostic is not None
+                if not passed:
                     raise RuntimeError(f'Mounted proof returned {result.returncode}: {result.stdout} {result.stderr}')
     else:
         source = subprocess.check_output([*flags,'--entrypoint','cat',image,'/project/.engine-imports'], text=True).strip()

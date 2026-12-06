@@ -1,4 +1,5 @@
 """Exercise a packaged Lean Beam MCP worker with networking disabled."""
+from contextlib import suppress
 import json
 import signal
 import subprocess
@@ -45,16 +46,19 @@ def smoke(image):
         line = next((i for i,s in enumerate(source.splitlines()) if ' := by ' in s),None)
         if line is None:
             raise ValueError('Packaged proof is missing')
-        character = source.splitlines()[line].index(' := by ')+len(' := by ')
+        prefix, marker, _ = source.splitlines()[line].partition(' := by ')
+        character = len((prefix + marker).encode('utf-16-le')) // 2
         goals=tool(4,'lean_goals',{**target,'version':version,'line':line,'character':character,'mode':'before'})
         if not goals.get('goals'):
             raise RuntimeError(f'Beam returned no proof goal: {goals}')
     finally:
         signal.alarm(0)
         signal.signal(signal.SIGALRM,previous)
-        process.stdin.close()
+        with suppress(BrokenPipeError):
+            process.stdin.close()
         subprocess.run(['docker','rm','-f',name],capture_output=True)
         process.wait(timeout=30)
+        process.stdout.close()
     print('Offline Beam version, proof sync and goals passed:',image)
 
 

@@ -47,13 +47,43 @@ jobs:
           py="$RUNNER_TEMP/coverage-env/bin/python"
           "$py" -m pip install coverage==7.13.4
           "$py" -m coverage run -m unittest discover -s tests
-          "$py" -m coverage report
-          "$py" -m coverage report --include=beam/upstream.py,scripts/plan.py,scripts/pending.py,scripts/release.py,engine/docker/prepare-project.py --fail-under=100
+          "$py" -m coverage report --fail-under=100
           "$py" -m coverage json -o unit-coverage.json
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: image-builds-python-unit-coverage
           path: unit-coverage.json
+  engine-compatibility:
+    name: Engine proofs on Lean ${{ matrix.version }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ['4.21.0', '4.22.0', '4.23.0', '4.24.0', '4.25.1']
+    env:
+      ELAN_TOOLCHAIN: leanprover/lean4:v${{ matrix.version }}
+      LEAN_VERSION: ${{ matrix.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install the matching Lean toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y elan
+          elan toolchain install "$ELAN_TOOLCHAIN"
+      - name: Compile the selected compatibility module and exercise five proof verdicts
+        working-directory: engine/lean
+        run: |
+          variant=$(python3 ../docker/compat-variant.py "$LEAN_VERSION")
+          cp "compat/$variant/Compat.lean" EurekaEngine/Compat.lean
+          lake build
+          LEAN_SYSROOT="$(lean --print-prefix)" PYTHONPATH=../../scripts python3 - <<'PYTHON'
+          from smoke import verify_engine
+          verify_engine([".lake/build/bin/engine-worker", "--name", "compat", "--imports", "import Init"],
+                        "import Init", "compat", 120)
+          PYTHON
   mac-client:
     strategy:
       fail-fast: false
