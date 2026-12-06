@@ -81,8 +81,15 @@ jobs:
           lake build
           LEAN_SYSROOT="$(lean --print-prefix)" PYTHONPATH=../../scripts python3 - <<'PYTHON'
           from smoke import verify_engine
-          verify_engine([".lake/build/bin/engine-worker", "--name", "compat", "--imports", "import Init"],
-                        "import Init", "compat", 120)
+          worker = [".lake/build/bin/engine-worker", "--name", "compat", "--imports", "import Init"]
+          verify_engine(worker, "import Init", "compat", 120)
+          try:
+              verify_engine(worker, "import Lean", "compat", 120)
+          except ValueError as error:
+              if "different source or import header" not in str(error):
+                  raise
+          else:
+              raise AssertionError("An image must not qualify after substituting the proof's imports")
           PYTHON
   mac-client:
     strategy:

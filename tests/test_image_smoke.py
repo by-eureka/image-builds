@@ -159,7 +159,8 @@ class EngineSmoke(unittest.TestCase):
             self.assertNotEqual(payloads["changed"]["formal_statement"], payloads["changed"]["content"])
             self.assertEqual(kwargs["timeout"], 480)
             return "\n".join(json.dumps(r) for r in [{"event": "ready", "environment": "core"},
-                        *[{"id": key, "result": {"okay": okay, "failed_declarations": failures}}
+                        *[{"id": key, "result": {"okay": okay, "failed_declarations": failures,
+                                                 "content": payloads[key]["content"] + "\n"}}
                           for key, (okay, failures) in expected.items()]])
         with patch("subprocess.check_output", side_effect=worker), patch.object(sys, "argv", ["smoke", "engine", "fixture"]):
             runpy.run_path(str(ROOT / "scripts/smoke.py"), run_name="__main__")
