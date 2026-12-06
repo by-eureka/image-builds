@@ -11,13 +11,20 @@ from smoke import verify_engine
 class WorkerProtocol(unittest.TestCase):
     def test_release_gate_rejects_incomplete_or_incorrect_verdicts(self):
         ready = {"event": "ready", "environment": "core"}
-        replies = [{"id": key, "result": {"okay": expected}} for key, expected in
-                   (("valid", True), ("invalid", False), ("verified", True), ("placeholder", False), ("changed", False))]
+        failed = ["eureka_smoke_add"]
+        def reply(key, okay, declarations):
+            return {"id": key, "result": {"okay": okay, "failed_declarations": declarations}}
+
+        replies = [reply("valid", True, []), reply("invalid", False, failed), reply("incomplete", True, failed),
+                   reply("verified", True, []), reply("placeholder", False, failed), reply("changed", False, failed)]
         for expected_error, messages in [
             ("greeting", [dict(ready, environment="other"), *replies]),
-            ("Expected 5", [ready, *replies[:-1]]),
-            ("result for changed", [ready, *replies[:-1], {"id": "changed", "result": {"okay": True}}]),
+            ("Expected 6", [ready, *replies[:-1]]),
+            ("result for changed", [ready, *replies[:-1], reply("changed", True, failed)]),
             ("result for valid", [ready, replies[1], replies[0], *replies[2:]]),
+            ("result for invalid", [ready, replies[0], {"id": "invalid", "result": {"okay": False}}, *replies[2:]]),
+            ("result for incomplete", [ready, *replies[:2], reply("incomplete", True, []), *replies[3:]]),
+            ("result for changed", [ready, *replies[:-1], reply("changed", False, ["other"])]),
         ]:
             with self.subTest(reason=expected_error):
                 output = "\n".join(map(json.dumps, messages))

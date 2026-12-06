@@ -12,27 +12,30 @@ from beam.smoke import smoke as beam_smoke
 
 
 def verify_engine(command, imports, name, timeout):
-    theorem = imports + '\ntheorem eureka_smoke_add : 1 + 1 = 2 := '
-    statement = theorem + 'sorry'
-    complete = theorem + 'by decide'
+    proof_name = 'eureka_smoke_add'
+    declaration = f'{imports}\ntheorem {proof_name} : '
+    statement = declaration + '1 + 1 = 2 := sorry'
+    complete = declaration + '1 + 1 = 2 := by decide'
     cases = [
-        ('valid', 'check', {'content': complete}, True),
-        ('invalid', 'check', {'content': imports + '\nexample : 1 + 1 = 3 := by decide'}, False),
-        ('verified', 'verify_proof', {'formal_statement': statement, 'content': complete}, True),
-        ('placeholder', 'verify_proof', {'formal_statement': statement, 'content': statement}, False),
+        ('valid', 'check', {'content': complete}, True, []),
+        ('invalid', 'check', {'content': declaration + '1 + 1 = 3 := by decide'}, False, [proof_name]),
+        ('incomplete', 'check', {'content': statement}, True, [proof_name]),
+        ('verified', 'verify_proof', {'formal_statement': statement, 'content': complete}, True, []),
+        ('placeholder', 'verify_proof', {'formal_statement': statement, 'content': statement}, False, [proof_name]),
         ('changed', 'verify_proof', {'formal_statement': statement,
-                                    'content': imports + '\ntheorem eureka_smoke_add : True := trivial'}, False),
+                                    'content': declaration + 'True := trivial'}, False, [proof_name]),
     ]
     requests = ''.join(json.dumps({'id': key, 'tool': tool, 'args': args}) + '\n'
-                       for key, tool, args, _ in cases)
+                       for key, tool, args, _, _ in cases)
     output = subprocess.check_output(command, input=requests, text=True, timeout=timeout)
     ready, *responses = map(json.loads, output.splitlines())
     if ready.get('event') != 'ready' or (name and ready.get('environment') != name):
         raise ValueError(f'Unexpected Engine greeting: {ready}')
     if len(responses) != len(cases):
         raise ValueError(f'Expected {len(cases)} Engine responses, received {len(responses)}')
-    for (key, _, _, expected), response in zip(cases, responses):
-        if response.get('id') != key or response.get('result', {}).get('okay') is not expected:
+    for (key, _, _, okay, failed), response in zip(cases, responses):
+        result = response.get('result', {})
+        if response.get('id') != key or result.get('okay') is not okay or result.get('failed_declarations') != failed:
             raise ValueError(f'Unexpected Engine proof result for {key}: {response}')
 
 

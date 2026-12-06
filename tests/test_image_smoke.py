@@ -139,22 +139,28 @@ class MountedProof(unittest.TestCase):
 
 
 class EngineSmoke(unittest.TestCase):
-    def test_installed_cli_uses_the_bundled_imports_and_checks_all_five_verdicts(self):
-        expected = {"valid": True, "invalid": False, "verified": True, "placeholder": False, "changed": False}
+    def test_installed_cli_checks_proof_outcomes_with_the_bundled_imports(self):
+        failed = ["eureka_smoke_add"]
+        expected = {"valid": (True, []), "invalid": (False, failed), "incomplete": (True, failed),
+                    "verified": (True, []), "placeholder": (False, failed), "changed": (False, failed)}
+
         def worker(command, **kwargs):
             if "--entrypoint" in command:
                 self.assertEqual(command[-4:], ["--entrypoint", "cat", "fixture", "/project/.engine-imports"])
                 return "import Init\n"
             cases = list(map(json.loads, kwargs["input"].splitlines()))
             self.assertEqual([r["id"] for r in cases], list(expected))
-            self.assertEqual([r["tool"] for r in cases], ["check", "check", "verify_proof", "verify_proof", "verify_proof"])
+            self.assertEqual([r["tool"] for r in cases], ["check"] * 3 + ["verify_proof"] * 3)
             self.assertTrue(all(r["args"]["content"].startswith("import Init\n") for r in cases))
             self.assertIn("= 3", cases[1]["args"]["content"])
-            self.assertEqual(cases[3]["args"]["content"], cases[3]["args"]["formal_statement"])
-            self.assertNotEqual(cases[4]["args"]["formal_statement"], cases[4]["args"]["content"])
+            payloads = {r["id"]: r["args"] for r in cases}
+            self.assertEqual(payloads["incomplete"]["content"], payloads["verified"]["formal_statement"])
+            self.assertEqual(payloads["placeholder"]["content"], payloads["placeholder"]["formal_statement"])
+            self.assertNotEqual(payloads["changed"]["formal_statement"], payloads["changed"]["content"])
             self.assertEqual(kwargs["timeout"], 480)
             return "\n".join(json.dumps(r) for r in [{"event": "ready", "environment": "core"},
-                        *[{"id": k, "result": {"okay": v}} for k, v in expected.items()]])
+                        *[{"id": key, "result": {"okay": okay, "failed_declarations": failures}}
+                          for key, (okay, failures) in expected.items()]])
         with patch("subprocess.check_output", side_effect=worker), patch.object(sys, "argv", ["smoke", "engine", "fixture"]):
             runpy.run_path(str(ROOT / "scripts/smoke.py"), run_name="__main__")
 
