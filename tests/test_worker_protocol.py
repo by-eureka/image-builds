@@ -17,7 +17,13 @@ class WorkerProtocol(unittest.TestCase):
 
         replies = [reply("valid", True, []), reply("invalid", False, failed), reply("incomplete", True, failed),
                    reply("verified", True, []), reply("placeholder", False, failed), reply("changed", False, failed)]
+        source = "import Init\ntheorem eureka_smoke_add : 1 + 1 = 2 := by decide\n"
+        replies[0]["result"]["content"] = source
+        different = reply("valid", True, [])
+        different["result"]["content"] = source.replace("import Init", "import Lean")
         for expected_error, messages in [
+            ("different source or import header", [ready, different, *replies[1:]]),
+            ("different source or import header", [ready, reply("valid", True, []), *replies[1:]]),
             ("greeting", [dict(ready, environment="other"), *replies]),
             ("Expected 6", [ready, *replies[:-1]]),
             ("result for changed", [ready, *replies[:-1], reply("changed", True, failed)]),

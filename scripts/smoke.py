@@ -37,6 +37,8 @@ def verify_engine(command, imports, name, timeout):
         result = response.get('result', {})
         if response.get('id') != key or result.get('okay') is not okay or result.get('failed_declarations') != failed:
             raise ValueError(f'Unexpected Engine proof result for {key}: {response}')
+        if key == 'valid' and result.get('content') != complete + '\n':
+            raise ValueError('Engine checked a different source or import header than the bundled proof')
 
 
 def verify(image, family, name=None):
