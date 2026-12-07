@@ -5,6 +5,7 @@ Messages in the three buckets the API uses, the fatal-error envelope, JSON
 argument readers that produce `user_error`s, and small string/position helpers.
 -/
 import Lean
+import Lean.Util.Diff
 import EurekaEngine.Compat
 
 open Lean
@@ -242,6 +243,28 @@ partial def nameEndsWith (n suffix : Name) : Bool :=
     | .str p s, .str q t => s == t && (q.isAnonymous || nameEndsWith p q)
     | .num p i, .num q j => i == j && (q.isAnonymous || nameEndsWith p q)
     | _, _ => false
+
+/-- Return the edited top-level document in the caller's line-ending convention. -/
+def sourceLineEndings (original output : String) : String := Id.run do
+  if !original.contains '\r' then return output
+  let canonical := original.crlfToLf
+  if canonical == original then return output
+  if canonical == output then return original
+  let mixed := (original.replace "\r\n" "").contains '\n'
+  if !mixed then return output.replace "\n" "\r\n"
+  -- In a mixed file, align surviving lines and give inserted lines the surrounding convention.
+  let rawLines := (original.splitOn "\n").toArray
+  let edited := (output.splitOn "\n").toArray
+  let mut sourceLine := 0
+  let mut crlf := rawLines[0]!.endsWith "\r"
+  let mut lines := #[]
+  for (action, line) in Diff.diff (canonical.splitOn "\n").toArray edited do
+    if action != .insert then
+      if sourceLine + 1 < rawLines.size then crlf := rawLines[sourceLine]!.endsWith "\r"
+      sourceLine := sourceLine + 1
+    if action != .delete then
+      lines := lines.push (if crlf && lines.size + 1 < edited.size then line ++ "\r" else line)
+  return String.intercalate "\n" lines.toList
 
 /-- Indentation (number of leading spaces) of the line containing byte position `p`. -/
 def lineIndent (src : String) (p : RawPos) : Nat := Id.run do

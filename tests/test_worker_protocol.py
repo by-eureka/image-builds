@@ -22,13 +22,22 @@ class WorkerProtocol(unittest.TestCase):
         different = reply("valid", True, [])
         different["result"]["content"] = source.replace("import Init", "import Lean")
         rejected = {"id": "fractional", "result": {"user_error": "invalid args: verbosity: Nat expected"}}
+        transforms = [
+            {"id": "erase", "result": {"content": "import Init\ntheorem eureka_smoke_local_type : True := by\n"
+                                                  "  have h : (have P := True; P) := sorry\n  exact h\n",
+                                      "lean_messages": {"errors": []}, "tool_messages": {"errors": []}}},
+            {"id": "lift", "result": {"content": "import Init\ntheorem eureka_smoke_local_value : True := by\n"
+                                                 "  have localCount := (2 : Nat)\n  trivial\n",
+                                     "lemma_names": [], "lean_messages": {"errors": []},
+                                     "tool_messages": {"errors": [], "warnings": ["kept a data-valued goal"]}}},
+        ]
         for expected_error, messages in [
             ("argument validation", [ready, reply("fractional", True, []), *replies]),
             ("argument validation", [ready, dict(rejected, id="other"), *replies]),
             ("different source or import header", [ready, rejected, different, *replies[1:]]),
             ("different source or import header", [ready, rejected, reply("valid", True, []), *replies[1:]]),
             ("greeting", [dict(ready, environment="other"), rejected, *replies]),
-            ("Expected 7", [ready, rejected, *replies[:-1]]),
+            ("Expected 9", [ready, rejected, *replies[:-1]]),
             ("result for changed", [ready, rejected, *replies[:-1], reply("changed", True, failed)]),
             ("result for valid", [ready, rejected, replies[1], replies[0], *replies[2:]]),
             ("result for invalid", [ready, rejected, replies[0], {"id": "invalid", "result": {"okay": False}}, *replies[2:]]),
@@ -36,6 +45,21 @@ class WorkerProtocol(unittest.TestCase):
             ("result for changed", [ready, rejected, *replies[:-1], reply("changed", False, ["other"])]),
         ]:
             with self.subTest(reason=expected_error):
-                output = "\n".join(map(json.dumps, messages))
+                output = "\n".join(map(json.dumps, [*messages, *transforms]))
+                with patch("smoke.subprocess.check_output", return_value=output), self.assertRaisesRegex(ValueError, expected_error):
+                    verify_engine(["test-worker"], "import Init", "core", 30)
+
+        for index, replacement, expected_error in [
+            (0, {"content": source}, "transformation for erase"),
+            (0, {"lean_messages": {"errors": ["type mismatch"]}}, "transformation for erase"),
+            (1, {"lemma_names": ["eureka_smoke_local_value.localCount"]}, "transformation for lift"),
+            (1, {"tool_messages": {"errors": ["failed"]}}, "transformation for lift"),
+            (1, {"tool_messages": {"errors": [], "warnings": []}}, "skipped data-valued"),
+        ]:
+            with self.subTest(index=index, replacement=replacement):
+                responses = [*transforms]
+                original = transforms[index]
+                responses[index] = {**original, "result": {**original["result"], **replacement}}
+                output = "\n".join(map(json.dumps, [ready, rejected, *replies, *responses]))
                 with patch("smoke.subprocess.check_output", return_value=output), self.assertRaisesRegex(ValueError, expected_error):
                     verify_engine(["test-worker"], "import Init", "core", 30)

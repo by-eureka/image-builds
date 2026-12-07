@@ -148,7 +148,7 @@ class EngineSmoke(unittest.TestCase):
             if "--entrypoint" in command:
                 self.assertEqual(command[-4:], ["--entrypoint", "cat", "fixture", "/project/.engine-imports"])
                 return "import Init\n"
-            invalid, *cases = map(json.loads, kwargs["input"].splitlines())
+            invalid, *cases, erase, lift = map(json.loads, kwargs["input"].splitlines())
             self.assertEqual(invalid, {"id": "fractional", "tool": "check",
                                        "args": {**cases[0]["args"], "verbosity": 1.5}})
             self.assertEqual([r["id"] for r in cases], list(expected))
@@ -159,12 +159,22 @@ class EngineSmoke(unittest.TestCase):
             self.assertEqual(payloads["incomplete"]["content"], payloads["verified"]["formal_statement"])
             self.assertEqual(payloads["placeholder"]["content"], payloads["placeholder"]["formal_statement"])
             self.assertNotEqual(payloads["changed"]["formal_statement"], payloads["changed"]["content"])
+            self.assertEqual((erase["id"], erase["tool"]), ("erase", "have2sorry"))
+            self.assertEqual((lift["id"], lift["tool"]), ("lift", "have2lemma"))
+            self.assertTrue(lift["args"]["reconstruct_callsite"])
+            self.assertIn("have h : (have P := True; P) := trivial", erase["args"]["content"])
+            self.assertIn("have localCount := (2 : Nat)", lift["args"]["content"])
             self.assertEqual(kwargs["timeout"], 480)
             return "\n".join(json.dumps(r) for r in [{"event": "ready", "environment": "core"},
                         {"id": "fractional", "result": {"user_error": "invalid args: verbosity: Nat expected"}},
                         *[{"id": key, "result": {"okay": okay, "failed_declarations": failures,
                                                  "content": payloads[key]["content"] + "\n"}}
-                          for key, (okay, failures) in expected.items()]])
+                          for key, (okay, failures) in expected.items()],
+                        {"id": "erase", "result": {"content": erase["args"]["content"].replace(":= trivial", ":= sorry") + "\n",
+                                                  "lean_messages": {"errors": []}, "tool_messages": {"errors": []}}},
+                        {"id": "lift", "result": {"content": lift["args"]["content"] + "\n", "lemma_names": [],
+                                                 "lean_messages": {"errors": []}, "tool_messages": {"errors": [],
+                                                     "warnings": ["kept a data-valued goal in place: Nat"]}}}])
         with patch("subprocess.check_output", side_effect=worker), patch.object(sys, "argv", ["smoke", "engine", "fixture"]):
             runpy.run_path(str(ROOT / "scripts/smoke.py"), run_name="__main__")
 

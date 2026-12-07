@@ -40,6 +40,10 @@ def runTacticOn (p : Processed) (type : Expr) (tac : String) : IO TacticOutcome 
         let proof ← instantiateMVars goal
         if proof.hasSorry || proof.hasExprMVar then
           return .failed "proof is incomplete"
+        -- A proof can name a theorem that depends on a placeholder several declarations away.
+        for c in proof.getUsedConstants do
+          if (← Lean.collectAxioms c).contains ``sorryAx then
+            return .failed "proof is incomplete"
         if (← Core.getMessageLog).hasErrors then
           let mut msgs : List String := []
           for m in (← Core.getMessageLog).toList do

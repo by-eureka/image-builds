@@ -1,10 +1,8 @@
 /-
 Eureka Engine: `merge`.
 
-Combines several Lean files: non-declaration commands are gathered first (grouped per
-file under a dashed separator), declarations are deduplicated by name and type
-(preferring complete proofs), conflicting names are renamed to unique ones, and the
-result is ordered by dependencies.
+Combines Lean files, preserving the source scopes of selected declarations and
+ordering their command groups by dependency.
 -/
 import Lean
 import EurekaEngine.Compat
@@ -37,6 +35,8 @@ structure MergeDecl where
   alts : Array String := #[]
   /-- Position in its document, for stable ordering. -/
   pos : Nat
+  /-- A mutual block is emitted as one command, including all its members. -/
+  mutualBlock : Bool := false
 
 /-- Are the two statements the same? Compared in `envA` when every constant exists there. -/
 def sameType (useDefEq : Bool) (a b : MergeDecl) : Bool :=
@@ -62,6 +62,16 @@ def sameValue (useDefEq : Bool) (a b : MergeDecl) : Bool :=
   | none, none => true
   | _, _ => false
 
+/-- Compare the meanings that names will have in the merged document. -/
+private def renamedExpr (mapping : Array (Name × Name)) (e : Expr) : Expr :=
+  if mapping.isEmpty then e else e.replace fun part => do
+    let .const n levels := part | none
+    let target ← renamedConst mapping (userFacingName n)
+    return mkConst target levels
+
+private def compatibleDecls (useDefEq : Bool) (a b : MergeDecl) : Bool :=
+  a.kind == b.kind && sameType useDefEq a b && (b.isTheorem || sameValue useDefEq a b)
+
 /-- Declarations of a processed document with the data the merge needs. -/
 def mergeDecls (doc : Nat) (p : Processed) : IO (Array MergeDecl) := do
   let decls ← collectDecls p
@@ -79,19 +89,198 @@ def mergeDecls (doc : Nat) (p : Processed) : IO (Array MergeDecl) := do
     out := out.push {
       doc, name := d.userName, kind := d.syn.kind, isTheorem := d.syn.isTheorem
       type := ci.type, value? := constValue? ci, env := d.env
-      text := stxText p.content d.cmd.stx, clean, deps, pos := d.cmd.startPos.idx }
+      text := stxText p.content d.cmd.stx, clean, deps, pos := d.cmd.startPos.idx
+      mutualBlock := (innerCommand d.cmd.stx).isOfKind ``Parser.Command.mutual }
   return out
+
+/-- Source edits to constant references and declaration names in the original environment. -/
+private def renameEdits (p : Processed) (mapping : Array (Name × Name)) : IO (Array Edit) := do
+  if mapping.isEmpty then return #[]
+  constantRenameEdits p (← collectDecls p) mapping
 
 /-- Apply a renaming map to a document (constant references and declaration names). -/
 def renameDocument (p : Processed) (mapping : Array (Name × Name)) : IO String := do
-  if mapping.isEmpty then return p.content
-  let decls ← collectDecls p
-  let mut edits : Array Edit := #[]
-  for (b, e, written, c) in constantReferences p decls do
-    let c := userFacingName c
-    let some c' := renamedConst mapping c | continue
-    edits := edits.push { start := b.idx, stop := e.idx, text := rewrittenIdent written c c' }
-  return applyEdits p.content edits
+  return applyEdits p.content (← renameEdits p mapping)
+
+private def renamedText (text : String) (start : Nat) (edits : Array Edit) : String := Id.run do
+  if edits.isEmpty then return text
+  let stop := start + text.utf8ByteSize
+  let localEdits := edits.filterMap fun edit =>
+    if start ≤ edit.start && edit.stop ≤ stop then
+      some {edit with start := edit.start - start, stop := edit.stop - start}
+    else none
+  return applyEdits text localEdits
+
+/-- Source scope and the replayable settings in force at a particular command. -/
+private structure MergeScope where
+  doc : Nat
+  pos : Nat
+  depth : Nat
+  opening : String
+  closing : String
+  setup : Array String := #[]
+  needs : Array Name := #[]
+deriving Inhabited, BEq
+
+private structure MergeUnit where
+  scopes : Array MergeScope := #[]
+  text : String := ""
+  provides : Array Name := #[]
+  needs : Array Name := #[]
+  cycle : Bool := false
+deriving Inhabited
+
+/-- Prefer source order. When a command needs a later winner, emit only that
+winner and its dependencies before resuming the source stream. -/
+private structure MergeOrder where
+  visiting : Std.HashSet Nat := {}
+  emitted : Std.HashSet Nat := {}
+  ordered : Array MergeUnit := #[]
+  cycle : Bool := false
+deriving Inhabited
+
+private partial def emitMergeUnit (units : Array MergeUnit) (providers : Std.HashMap Name Nat)
+    (index : Nat) : StateM MergeOrder Unit := do
+  if (← get).emitted.contains index then return
+  if (← get).visiting.contains index then
+    modify fun s => {s with cycle := true}
+    return
+  let u := units[index]!
+  modify fun s => {s with visiting := s.visiting.insert index}
+  for n in u.needs do
+    if let some parent := providers[n]? then
+      if parent != index then emitMergeUnit units providers parent
+  modify fun s => {s with
+    visiting := s.visiting.erase index, emitted := s.emitted.insert index
+    ordered := s.ordered.push u, cycle := s.cycle || u.cycle}
+
+private def orderMergeUnits (units : Array MergeUnit) : MergeOrder := Id.run do
+  let mut providers : Std.HashMap Name Nat := {}
+  for i in [:units.size] do
+    for n in units[i]!.provides do providers := providers.insert n i
+  return ((List.range units.size).forM (emitMergeUnit units providers)).run {} |>.2
+
+private def combineMergeUnits (scopes : Array MergeScope) (pieces : Array MergeUnit) : MergeUnit :=
+  let result := orderMergeUnits pieces
+  { scopes, text := "\n\n".intercalate (result.ordered.map (·.text)).toList
+    provides := pieces.flatMap (·.provides), needs := pieces.flatMap (·.needs), cycle := result.cycle }
+
+private def isScopeSetting (cmd : Syntax) : Bool :=
+  [``Parser.Command.open, ``Parser.Command.variable, ``Parser.Command.universe, ``Parser.Command.set_option,
+   ``Parser.Command.include, ``Parser.Command.omit].contains cmd.getKind
+
+/-- A new source scope can be reopened if dependency ordering moves a command.
+Lean expands a dotted namespace or section into one frame per name component. -/
+private def pushMergeScopes (scopes : Array MergeScope) (doc : Nat) (cmd : CmdInfo) (text : String) : Array MergeScope := Id.run do
+  let mut out := scopes
+  let headers := cmd.openedScopeHeaders
+  for i in [:headers.size] do
+    let h := headers[i]!
+    let label := (Name.mkSimple h).toString
+    let opening := if headers.size == 1 then text else
+      -- The name is the final token of a section or namespace command.
+      let start := (cmd.stx.getArgs.reverse.findSome? fun arg =>
+        if let some ident := arg.find? (·.isIdent) then ident.getPos? else none)
+      let prefixText := (start.map fun pos => byteSlice text 0 (pos.idx - cmd.startPos.idx)).getD "namespace "
+      prefixText ++ label
+    let depth := cmd.scopeDepthAfter - headers.size + i + 1
+    out := out.push { doc, pos := cmd.startPos.idx, depth, opening, closing := if h.isEmpty then "end" else "end " ++ label }
+  return out
+
+private def mergeUnits (doc : Nat) (p : Processed) (originals winners : Array MergeDecl)
+    (mapping : Array (Name × Name)) (edits : Array Edit) (includeAlts : Bool) : Array MergeUnit := Id.run do
+  let mapped := fun n => (renamedConst mapping n).getD n
+  let positions := originals.foldl (fun (s : Std.HashSet Nat) d => s.insert d.pos) {}
+  let mut chosenAt : Std.HashMap Nat (Array MergeDecl) := {}
+  for d in winners do
+    if d.doc == doc then chosenAt := chosenAt.insert d.pos ((chosenAt.getD d.pos #[]).push d)
+  let mut units := #[]
+  let mut scopes : Array MergeScope := #[]
+  let root : MergeScope := { doc, pos := 0, depth := 0, opening := "section", closing := "end" }
+  let mut depth := 0
+  -- Commands such as local notation and attributes have effects that cannot
+  -- safely be replayed. Keep their remaining source scope together.
+  let mut opaqueDepth : Option Nat := none
+  let mut pieces : Array MergeUnit := #[]
+  let mut group : MergeUnit := {}
+  for cmd in p.cmds do
+    if Parser.isTerminalCommand cmd.stx then continue
+    let before := depth
+    depth := cmd.scopeDepthAfter
+    if opaqueDepth.any (depth < ·) then
+      units := units.push (combineMergeUnits scopes pieces)
+      pieces := #[]
+      opaqueDepth := none
+    let pos := cmd.startPos.idx
+    let chosen := chosenAt.getD pos #[]
+    if positions.contains pos && chosen.isEmpty then continue
+    let mut text := renamedText (stxText p.content cmd.stx) pos edits
+    if text.isEmpty then continue
+    let mut needs := chosen.flatMap (·.deps)
+    if chosen.isEmpty then
+      needs := (termInfos cmd).flatMap fun (_, ti) => ti.expr.getUsedConstants.map fun n => mapped (userFacingName n)
+    if opaqueDepth.isNone then
+      if !cmd.openedScopeHeaders.isEmpty then
+        scopes := pushMergeScopes scopes doc cmd text
+        -- Even an empty namespace can be opened by a later document.
+        units := units.push {scopes}
+        continue
+      if depth < before then
+        scopes := scopes.filter (·.depth ≤ depth)
+        continue
+      if isScopeSetting cmd.stx then
+        if scopes.isEmpty then scopes := #[root]
+        scopes := scopes.modify (scopes.size - 1) fun f => {f with setup := f.setup.push text, needs := f.needs ++ needs}
+        units := units.push {scopes, needs := scopes.flatMap (·.needs)}
+        continue
+      if isScopingCommand cmd.stx || chosen.any (·.kind == "instance") then
+        if scopes.isEmpty then scopes := #[root]
+        opaqueDepth := some depth
+    for d in chosen do
+      if includeAlts || !d.clean then
+        for alt in d.alts do
+          let label := if d.clean then "alternative" else "unsuccessful attempt"
+          text := text ++ s!"\n\n/-\n-- {label}\n{alt}\n-/"
+    let provided := chosen.map (·.name)
+    let scopedNeeds := scopes.flatMap (·.needs)
+    if opaqueDepth.isSome then
+      group := {
+        provides := group.provides ++ provided, needs := group.needs ++ needs ++ scopedNeeds
+        text := if group.text.isEmpty then text else group.text ++ "\n\n" ++ text}
+      if opaqueDepth == some depth then
+        pieces := pieces.push group
+        group := {}
+    else
+      units := units.push {scopes, text, provides := provided, needs := needs ++ scopedNeeds}
+  if !group.text.isEmpty then pieces := pieces.push group
+  if !pieces.isEmpty then units := units.push (combineMergeUnits scopes pieces)
+  return units
+
+/-- Keep common scope frames open. When execution returns to a source frame,
+restore its original options, variables and open declarations. -/
+private def renderMergeUnits (units : Array MergeUnit) (header : String) : String := Id.run do
+  let mut parts := #[header]
+  let mut active : Array MergeScope := #[]
+  for u in units.push {} do
+    let mut keep := 0
+    while keep < min active.size u.scopes.size && active[keep]! == u.scopes[keep]! do keep := keep + 1
+    let old := active[keep]?
+    let next := u.scopes[keep]?
+    let extendsSetup := match old, next with
+      | some a, some b => a.doc == b.doc && a.pos == b.pos && a.depth == b.depth &&
+        a.setup == b.setup.extract 0 a.setup.size
+      | _, _ => false
+    let shared := if extendsSetup then keep + 1 else keep
+    for f in (active.extract shared active.size).reverse do parts := parts.push f.closing
+    if extendsSetup then
+      let a := active[keep]!
+      let b := u.scopes[keep]!
+      parts := parts ++ b.setup.extract a.setup.size b.setup.size
+    for f in u.scopes.extract shared u.scopes.size do
+      parts := (parts.push f.opening) ++ f.setup
+    if !u.text.isEmpty then parts := parts.push u.text
+    active := u.scopes
+  return "\n\n".intercalate parts.toList ++ "\n"
 
 def merge : Tool := fun base args cancelTk? => do
   let t0 ← tryIO nowMs
@@ -103,28 +292,46 @@ def merge : Tool := fun base args cancelTk? => do
   let reparse ← Args.bool args "reparse" true
   let cfg := common.toConfig cancelTk?
   let mut tool : Msgs := {}
-  -- Phase 1: elaborate every document and decide renames and aliases, document by document.
+  -- Reserve the original public names before assigning names to conflicts.
   let mut processed : Array Processed := #[]
+  let mut originals : Array (Array MergeDecl) := #[]
+  let mut usedNames : Std.HashSet Name := {}
   for doc in documents do
-    processed := processed.push (← runProcess base cfg doc common.timeoutSeconds)
+    let p ← runProcess base cfg doc common.timeoutSeconds
+    let ds ← tryIO (mergeDecls processed.size p)
+    for d in ds do usedNames := usedNames.insert d.name
+    originals := originals.push ds
+    processed := processed.push p
   let mut seen : Array MergeDecl := #[]
   let mut docMaps : Array (Array (Name × Name)) := #[]
-  let mut usedNames : Std.HashSet Name := {}
-  for i in [:processed.size] do
-    let some p := processed[i]? | continue
-    let ds ← tryIO (mergeDecls i p)
+  let mut repeatedBlocks : Std.HashSet (Nat × Nat) := {}
+  for i in [:originals.size] do
+    let some ds := originals[i]? | continue
     let mut mapping : Array (Name × Name) := #[]
     for d in ds do
+      if repeatedBlocks.contains (i, d.pos) then continue
+      let d := { d with type := renamedExpr mapping d.type, value? := d.value?.map (renamedExpr mapping) }
       let sameName := seen.filter (·.name == d.name)
+      if d.mutualBlock then
+        if let some prev := sameName.find? (fun s => s.mutualBlock && s.doc != i && s.text == d.text) then
+          let members := ds.filter (·.pos == d.pos)
+          let previous := seen.filter fun s => s.doc == prev.doc && s.pos == prev.pos
+          if members.size == previous.size && members.all (fun member =>
+              previous.any fun s => s.name == member.name && (s.clean || !member.clean) &&
+                compatibleDecls useDefEq s {member with type := renamedExpr mapping member.type, value? := member.value?.map (renamedExpr mapping)}) then
+            repeatedBlocks := repeatedBlocks.insert (i, d.pos)
+            continue
       if !sameName.isEmpty then
-        let compatible := sameName.any fun s => sameType useDefEq s d && (d.isTheorem || sameValue useDefEq s d)
+        let compatible := sameName.any fun s =>
+          (if d.mutualBlock then !s.mutualBlock && (!s.clean || d.clean) else !s.mutualBlock || s.clean) &&
+          compatibleDecls useDefEq s d
         if !compatible then
           -- Conflict: give this document's declaration a fresh name.
           let mut k := 1
-          let mut fresh := Name.mkSimple s!"{d.name}_{k}"
+          let mut fresh := d.name.appendAfter s!"_{k}"
           while usedNames.contains fresh do
             k := k + 1
-            fresh := Name.mkSimple s!"{d.name}_{k}"
+            fresh := d.name.appendAfter s!"_{k}"
           usedNames := usedNames.insert fresh
           mapping := mapping.push (d.name, fresh)
           tool := tool.info s!"renaming `{d.name}` -> `{fresh}` (document {i + 1})"
@@ -133,86 +340,55 @@ def merge : Tool := fun base args cancelTk? => do
           seen := seen.push d
       else
         -- Same statement under another name: alias to the first name.
-        match seen.find? fun s => s.isTheorem && d.isTheorem && sameType useDefEq s d with
+        match seen.find? fun s => !d.mutualBlock && !s.mutualBlock && s.isTheorem && d.isTheorem && sameType useDefEq s d with
         | some s =>
           mapping := mapping.push (d.name, s.name)
           tool := tool.info s!"merging `{d.name}` into `{s.name}` (document {i + 1})"
           seen := seen.push { d with name := s.name }
         | none =>
-          usedNames := usedNames.insert d.name
           seen := seen.push d
     docMaps := docMaps.push mapping
-  -- Phase 2: apply the renames and re-elaborate the renamed documents.
-  let mut renamed : Array Processed := #[]
+  -- Read proof quality and dependencies from the originals. Aliases may give two
+  -- declarations the same name before their alternatives have been combined.
+  let mut merged : Array MergeDecl := #[]
+  let mut docEdits : Array (Array Edit) := #[]
   for i in [:processed.size] do
     let some p := processed[i]? | continue
-    let text ← tryIO (renameDocument p (docMaps[i]?.getD #[]))
-    if text == p.content then renamed := renamed.push p
-    else renamed := renamed.push (← runProcess base cfg text common.timeoutSeconds)
-  -- Phase 3: collect declarations, merge same-name entries, gather other commands.
-  let mut merged : Array MergeDecl := #[]
-  let mut groups : Array (Array String) := #[]
-  for i in [:renamed.size] do
-    let some p := renamed[i]? | continue
-    let mut group : Array String := #[]
-    for cmd in p.cmds do
-      if (declsInCommand cmd.index cmd.stx).isEmpty && !Parser.isTerminalCommand cmd.stx then
-        let text := trim (stxText p.content cmd.stx)
-        if !text.isEmpty then group := group.push text
-    groups := groups.push group
-    for d in ← tryIO (mergeDecls i p) do
+    let mapping := docMaps[i]?.getD #[]
+    let mapped := fun n => (renamedConst mapping n).getD n
+    let edits ← tryIO (renameEdits p mapping)
+    docEdits := docEdits.push edits
+    for d in originals[i]?.getD #[] do
+      if repeatedBlocks.contains (i, d.pos) then continue
+      let name := mapped d.name
+      let deps := d.deps.map mapped
+      let d := {d with
+        name, deps, text := renamedText d.text d.pos edits
+        clean := d.clean && !deps.contains name}
       match merged.findIdx? (·.name == d.name) with
       | some j =>
         match merged[j]? with
         | some m =>
           -- Prefer the complete proof; keep the other as an alternative.
-          if (!m.clean && d.clean) then
+          if d.mutualBlock || (!m.clean && d.clean) then
             merged := merged.set! j { d with alts := m.alts.push m.text ++ d.alts }
           else
             merged := merged.set! j { m with alts := m.alts.push d.text }
         | none => pure ()
       | none => merged := merged.push d
-  -- Phase 4: dependency order (declarations referring to others come after them).
-  let names := merged.map (·.name)
-  let mut order : Array Nat := #[]
-  let mut placed : Std.HashSet Name := {}
-  let mut remaining := (List.range merged.size).toArray
-  let mut guard := 0
-  while !remaining.isEmpty && guard ≤ merged.size + 1 do
-    guard := guard + 1
-    let mut progressed := false
-    let mut next : Array Nat := #[]
-    for j in remaining do
-      let some d := merged[j]? | continue
-      let ready := d.deps.all fun dep => placed.contains dep || !names.contains dep
-      if ready then
-        order := order.push j
-        placed := placed.insert d.name
-        progressed := true
-      else next := next.push j
-    remaining := next
-    if !progressed then
-      -- A cycle (mutual recursion across files): emit the rest in document order.
-      for j in remaining do order := order.push j
-      remaining := #[]
-  -- Assemble.
-  let header := match renamed[0]? with
+  let mut units := #[]
+  for i in [:processed.size] do
+    let some p := processed[i]? | continue
+    units := units ++ mergeUnits i p (originals[i]?.getD #[]) merged (docMaps[i]?.getD #[])
+      (docEdits[i]?.getD #[]) includeAlts
+  let header := match processed[0]? with
     | some p0 => trim (byteSlice p0.content 0 p0.bodyPos.idx)
     | none => ""
   let header := if header.isEmpty then base.headerText else header
-  let mut parts : Array String := #[header]
-  for group in groups do
-    if !group.isEmpty then
-      parts := parts.push ("----------------------\n" ++ "\n".intercalate group.toList)
-  for j in order do
-    let some d := merged[j]? | continue
-    parts := parts.push d.text
-    let showAlts := includeAlts || !d.clean
-    if showAlts then
-      for alt in d.alts do
-        let label := if d.clean then "alternative" else "unsuccessful attempt"
-        parts := parts.push s!"/-\n-- {label}\n{alt}\n-/"
-  let out := "\n\n".intercalate parts.toList ++ "\n"
+  let order := orderMergeUnits units
+  if order.cycle then
+    tool := tool.warning "Some command groups depend on one another. Check the merged file's Lean diagnostics."
+  let out := renderMergeUnits order.ordered header
   let lean ← tryIO <|
     if reparse then do
       let p' ← process base cfg out

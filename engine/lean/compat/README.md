@@ -13,7 +13,7 @@ For this version the result is `pre-raw-treemap`. The [Dockerfile](../../docker/
 | Module | What changes |
 | --- | --- |
 | [current](current/Compat.lean) | Uses `String.Pos.Raw` and the newer signatures for name resolution and diagnostic messages. |
-| [pre-raw-treemap](pre-raw-treemap/Compat.lean) | Uses `String.Pos` and the earlier signatures. |
-| [pre-raw](pre-raw/Compat.lean) | Also handles the older `RBNode` representation of JSON objects. |
+| [pre-raw-treemap](pre-raw-treemap/Compat.lean) | Uses `String.Pos` and reads the list of suggested edits from the older code-action format. |
+| [pre-raw](pre-raw/Compat.lean) | Also handles `RBNode` JSON objects, token-aware name printing and the older API for printing lifted proof parameters. |
 
 When changing the current worker's compatibility code, keep [the local build module](../EurekaEngine/Compat.lean) and the `current` image variant in sync. [Build the worker and test a tool](../../CONTRIBUTING.md#change-a-proof-tool)
