@@ -36,6 +36,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Verify the source revision for the Engine image
+        if: fromJSON(inputs.spec).family == 'engine'
+        uses: ./.github/actions/check-engine-source
       - name: Make room for compiled Mathlib on the hosted VM
         if: runner.environment == 'github-hosted'
         run: |
