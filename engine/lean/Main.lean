@@ -21,6 +21,14 @@ def main (argv : List String) : IO UInt32 := do
   let wargs := parseArgs argv {}
   let headerText := (← IO.getEnv "ENGINE_IMPORTS").map (·.replace "\\n" "\n") |>.getD wargs.headerText
   Lean.initSearchPath (← Lean.findSysroot)
+  if argv.head? == some "--strict-request" then
+    let some milliseconds := (argv[1]?.bind String.toNat?)
+      | throw <| IO.userError "missing strict-import deadline"
+    let line ← StrictProcess.readOwnedRequest milliseconds.toUInt32
+    let base : BaseEnv := { name := wargs.name, headerText, imports := #[], env := ← Lean.mkEmptyEnvironment }
+    handle base line (← IO.getStdout) none
+    exitStrictWorker 0
+    return 0
   unsafe Lean.enableInitializersExecution
   let t0 ← IO.monoMsNow
   let imports ← configuredImports headerText (← IO.getStderr)

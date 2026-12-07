@@ -12,6 +12,11 @@ open Lean
 
 namespace EurekaEngine
 
+/-- Older Lean runtimes lack `IO.Process.forceExit`. C99 _Exit skips stdio cleanup. -/
+@[extern c inline "({ extern void _Exit(int); _Exit(#1); lean_box(0); })"]
+opaque exitStrictWorker (status : UInt8) : IO Unit
+
+
 /-- A raw byte position into a source string. -/
 abbrev RawPos := String.Pos
 

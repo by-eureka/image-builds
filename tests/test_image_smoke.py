@@ -142,7 +142,7 @@ class EngineSmoke(unittest.TestCase):
     def test_installed_cli_checks_proof_outcomes_with_the_bundled_imports(self):
         failed = ["eureka_smoke_add"]
         expected = {"valid": (True, []), "invalid": (False, failed), "incomplete": (True, failed),
-                    "verified": (True, []), "placeholder": (False, failed), "changed": (False, failed)}
+                    "explicit": (True, []), "verified": (True, []), "placeholder": (False, failed), "changed": (False, failed)}
 
         def worker(command, **kwargs):
             if "--entrypoint" in command:
@@ -152,10 +152,13 @@ class EngineSmoke(unittest.TestCase):
             self.assertEqual(invalid, {"id": "fractional", "tool": "check",
                                        "args": {**cases[0]["args"], "verbosity": 1.5}})
             self.assertEqual([r["id"] for r in cases], list(expected))
-            self.assertEqual([r["tool"] for r in cases], ["check"] * 3 + ["verify_proof"] * 3)
-            self.assertTrue(all(r["args"]["content"].startswith("import Init\n") for r in cases))
+            self.assertEqual([r["tool"] for r in cases], ["check"] * 4 + ["verify_proof"] * 3)
+            self.assertTrue(all(r["args"]["content"].startswith("import Init\n") for r in cases if r["id"] != "explicit"))
             self.assertIn("= 3", cases[1]["args"]["content"])
             payloads = {r["id"]: r["args"] for r in cases}
+            self.assertIs(payloads["explicit"]["ignore_imports"], False)
+            self.assertTrue(payloads["explicit"]["content"].startswith("import Lean.Environment\n"))
+            self.assertIn("(e : Lean.Environment)", payloads["explicit"]["content"])
             self.assertEqual(payloads["incomplete"]["content"], payloads["verified"]["formal_statement"])
             self.assertEqual(payloads["placeholder"]["content"], payloads["placeholder"]["formal_statement"])
             self.assertNotEqual(payloads["changed"]["formal_statement"], payloads["changed"]["content"])

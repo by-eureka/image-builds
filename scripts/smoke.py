@@ -20,6 +20,8 @@ def verify_engine(command, imports, name, timeout):
         ('valid', 'check', {'content': complete}, True, []),
         ('invalid', 'check', {'content': declaration + '1 + 1 = 3 := by decide'}, False, [proof_name]),
         ('incomplete', 'check', {'content': statement}, True, [proof_name]),
+        ('explicit', 'check', {'ignore_imports': False, 'content': 'import Lean.Environment\n'
+                                'theorem eureka_smoke_env (e : Lean.Environment) : e = e := rfl'}, True, []),
         ('verified', 'verify_proof', {'formal_statement': statement, 'content': complete}, True, []),
         ('placeholder', 'verify_proof', {'formal_statement': statement, 'content': statement}, False, [proof_name]),
         ('changed', 'verify_proof', {'formal_statement': statement,
@@ -45,11 +47,11 @@ def verify_engine(command, imports, name, timeout):
     invalid, *proofs, erased, lifted = responses
     if invalid != {'id': 'fractional', 'result': {'user_error': 'invalid args: verbosity: Nat expected'}}:
         raise ValueError(f'Unexpected Engine argument validation: {invalid}')
-    for (key, _, _, okay, failed), response in zip(cases, proofs):
+    for (key, _, args, okay, failed), response in zip(cases, proofs):
         result = response.get('result', {})
         if response.get('id') != key or result.get('okay') is not okay or result.get('failed_declarations') != failed:
             raise ValueError(f'Unexpected Engine proof result for {key}: {response}')
-        if key == 'valid' and result.get('content') != complete + '\n':
+        if key in ('valid', 'explicit') and result.get('content') != args['content'] + '\n':
             raise ValueError('Engine checked a different source or import header than the bundled proof')
 
     for response, key, expected in [
