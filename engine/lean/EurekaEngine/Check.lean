@@ -63,16 +63,17 @@ def Selection.parse (args : Json) (theoremsOnlyDefault : Bool := true) : EngineM
     indices? := ← Args.intList? args "indices"
     theoremsOnly := ← Args.bool args "theorems_only" theoremsOnlyDefault }
 
-/-- `120.0`, `2.5`: seconds without trailing zeros (at least one decimal). -/
-def formatSeconds (t : Float) : String :=
-  let whole := t.floor
-  if t == whole then s!"{whole.toUInt64.toNat}.0"
-  else
-    let tenths := ((t - whole) * 1000).round.toUInt64.toNat
-    let frac := toString tenths
-    let frac := "".pushn '0' (3 - frac.length) ++ frac
-    let frac := (frac.toList.reverse.dropWhile (· == '0')).reverse.asString
-    s!"{whole.toUInt64.toNat}.{frac}"
+/-- Render a deadline to the nearest millisecond, keeping at least one decimal place. -/
+def formatSeconds (t : Float) : String := Id.run do
+  let millis := (t * 1000).round.toUInt64.toNat
+  let whole := millis / 1000
+  let remainder := millis % 1000
+  let tenths := remainder / 100
+  let hundredths := remainder / 10 % 10
+  let thousandths := remainder % 10
+  if thousandths != 0 then return s!"{whole}.{tenths}{hundredths}{thousandths}"
+  if hundredths != 0 then return s!"{whole}.{tenths}{hundredths}"
+  return s!"{whole}.{tenths}"
 
 /-- Run the frontend, converting cancellation into the API's timeout error. -/
 def runProcess (base : BaseEnv) (cfg : ProcessConfig) (content : String) (timeoutSeconds : Float) : EngineM Processed := do

@@ -37,7 +37,11 @@ def table : List (String × Tool) := [
 ]
 
 def find? (name : String) : Option Tool :=
-  (table.find? (·.1 == name)).map (·.2)
+  (table.find? (·.1 == name)).map fun (_, tool) base args token => do
+    let result ← tool base args token
+    let .ok (.str original) := args.getObjVal? "content" | return result
+    let .ok (.str output) := result.getObjVal? "content" | return result
+    return result.setObjVal! "content" (.str (sourceLineEndings original output))
 
 end Tools
 end EurekaEngine

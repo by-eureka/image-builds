@@ -21,6 +21,19 @@ abbrev RawPos := String.Pos
 /-- Raw position from a byte index. -/
 @[inline] def RawPos.ofIdx (n : Nat) : RawPos := ⟨n⟩
 
+/-- Print a name that can be parsed in the current environment, escaping reserved tokens. -/
+def nameInSource (n : Name) (tokens : Parser.TokenTable) : String :=
+  n.toStringWithToken (isToken := fun s => (tokens.find? s).isSome)
+
+/-- Text edits exposed by Lean's “Try this” code action, in preference order. -/
+def tryThisEdits (info : Meta.Tactic.TryThis.TryThisInfo) : Array Lsp.TextEdit :=
+  info.suggestionTexts.map fun (text, _) => { range := info.range, newText := text }
+
+open PrettyPrinter.Delaborator SubExpr Parser.Term in
+/-- Delaborate the binders preceding the lifted goal, retaining its result type separately. -/
+def delabLiftedBinders {α : Type} (finish : TSyntaxArray ``bracketedBinder → Term → DelabM α) : DelabM α :=
+  delabForallParamsWithSignature finish
+
 /-- Set an option value of any supported type. -/
 def setOption (opts : Options) (name : Name) (v : DataValue) : Options :=
   opts.insert name v

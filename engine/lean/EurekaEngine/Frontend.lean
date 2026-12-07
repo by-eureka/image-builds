@@ -40,6 +40,10 @@ structure CmdInfo where
   /-- Namespace and open declarations in effect when the command was elaborated. -/
   currNamespace : Name
   openDecls : List OpenDecl
+  levelNames : List Name := []
+  /-- Number of namespace and section frames still open after this command. -/
+  scopeDepthAfter : Nat := 0
+  openedScopeHeaders : Array String := #[]
   messages : Array Message
   trees : Array InfoTree
   wallMs : Nat
@@ -93,7 +97,7 @@ structure ProcessConfig where
   runEnvLinters : Bool := false
   globalOptions : Options := {}
   skipProofs : SkipProofs := .none
-  /-- `false` parses only, without elaborating any command (`extract_decls` with `elaborate=false`). -/
+  /-- `false` parses declarations and tracks scope commands without elaborating the declarations. -/
   elaborate : Bool := true
   cancelTk? : Option IO.CancelToken := none
   /-- Header to substitute when ignoring imports; defaults to the base environment's. -/
@@ -189,6 +193,8 @@ partial def exampleToDef (stx : Syntax) (name : Name) : Syntax :=
 private def prepare (base : BaseEnv) (cfg : ProcessConfig) (content : String) :
     IO (String × Parser.InputContext × Syntax × Parser.ModuleParserState × Array Message × Environment × Bool) := do
   let ictx := Parser.mkInputContext content "-"
+  -- Lean's syntax offsets index its LF-normalized source, including when slicing a header.
+  let content := ictx.fileMap.source
   trace "prepare: input context"
   let (header, ps, msgs) ← Parser.parseHeader ictx
   trace "prepare: header parsed"
@@ -207,7 +213,7 @@ private def prepare (base : BaseEnv) (cfg : ProcessConfig) (content : String) :
     let ictx' := Parser.mkInputContext content' "-"
     let (header', ps', msgs') ← Parser.parseHeader ictx'
     trace "prepare: substituted header parsed"
-    return (content', ictx', header', ps', allMessages msgs', base.env, true)
+    return (ictx'.fileMap.source, ictx', header', ps', allMessages msgs', base.env, true)
   -- Process the imports as written: slow, and the module may be missing.
   let opts := buildOptions cfg
   let (env, msgs') ← processHeader header opts msgs ictx
@@ -231,6 +237,15 @@ def runExtraCommand (st : Command.State) (text : String) : IO (Array Message × 
 /-- Thrown when the request's cancel token fired during elaboration. -/
 def timeoutMarker := "__eureka_timeout__"
 
+/-- Parse-only scans need Lean's namespace stack to qualify declaration names.
+Only the built-in scope handlers run during a scan. -/
+private def commandAction? (elaborate : Bool) (cmd : Syntax) : Option (Command.CommandElabM Unit) :=
+  if elaborate then some (Command.elabCommandTopLevel cmd)
+  else if cmd.isOfKind ``Parser.Command.namespace then some (Command.elabNamespace cmd)
+  else if cmd.isOfKind ``Parser.Command.section then some (Command.elabSection cmd)
+  else if cmd.isOfKind ``Parser.Command.end then some (Command.elabEnd cmd)
+  else none
+
 /-- Process `content` on top of `base`. Throws an `IO.userError timeoutMarker` on cancellation. -/
 def process (base : BaseEnv) (cfg : ProcessConfig) (content : String) : IO Processed := do
   trace "process: start"
@@ -245,6 +260,7 @@ def process (base : BaseEnv) (cfg : ProcessConfig) (content : String) : IO Proce
   let mut idx := 0
   let mut done := false
   while !done do
+    let scopeDepthBefore := st.scopes.length
     let scope := st.scopes.head!
     let pmctx : Parser.ParserModuleContext :=
       { env := st.env, options := scope.opts, currNamespace := scope.currNamespace, openDecls := scope.openDecls }
@@ -273,11 +289,12 @@ def process (base : BaseEnv) (cfg : ProcessConfig) (content : String) : IO Proce
     let mut messages := allMessages pmsgs
     let mut trees : Array InfoTree := #[]
     let mut aborted? : Option String := none
-    if cfg.elaborate then
+    if let some action := commandAction? cfg.elaborate elabStx then
       let cmdCtx : Command.Context :=
         { cmdPos, fileName := ictx.fileName, fileMap := ictx.fileMap, snap? := none, cancelTk? := cfg.cancelTk? }
-      let st0 := { st with messages := {} }
-      match ← (Command.elabCommandTopLevel elabStx |>.run cmdCtx |>.run st0).toIO' with
+      -- Older compilers append each command's trees to the incoming forest.
+      let st0 := { st with messages := {}, infoState := { st.infoState with trees := {} } }
+      match ← (action.run cmdCtx |>.run st0).toIO' with
       | .ok (_, st') =>
         messages := messages ++ allMessages st'.messages
         trees := st'.infoState.trees.toArray
@@ -317,7 +334,9 @@ def process (base : BaseEnv) (cfg : ProcessConfig) (content : String) : IO Proce
     cmds := cmds.push {
       index := idx, stx := cmd, elabStx, startPos := cmd.getPos?.getD cmdPos
       endPos := cmd.getTailPos?.getD ps.pos
-      currNamespace := scope.currNamespace, openDecls := scope.openDecls
+      currNamespace := scope.currNamespace, openDecls := scope.openDecls, levelNames := scope.levelNames
+      scopeDepthAfter := st.scopes.length - 1
+      openedScopeHeaders := ((st.scopes.take (st.scopes.length - scopeDepthBefore)).reverse.map (·.header)).toArray
       messages, trees, wallMs := w1 - w0, heartbeats := hb1 - hb0
       envBefore, envAfter := st.env, newConsts, skipped := skip, aborted?, exampleEnv? }
     idx := idx + 1

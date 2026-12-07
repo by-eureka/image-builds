@@ -21,6 +21,35 @@ abbrev RawPos := String.Pos
 /-- Raw position from a byte index. -/
 @[inline] def RawPos.ofIdx (n : Nat) : RawPos := ⟨n⟩
 
+/-- Print a name that can be parsed in the current environment, escaping reserved tokens. -/
+def nameInSource (n : Name) (tokens : Parser.TokenTable) : String :=
+  n.toString (isToken := fun s => (tokens.find? s).isSome)
+
+/-- Text edits exposed by Lean's “Try this” code action, in preference order. -/
+def tryThisEdits (info : Meta.Tactic.TryThis.TryThisInfo) : Array Lsp.TextEdit :=
+  info.suggestionTexts.map fun (text, _) => { range := info.range, newText := text }
+
+open PrettyPrinter.Delaborator SubExpr Parser.Term in
+/-- Lean 4.21 only exposes its signature printer for existing constants. Stop at the
+    first let or hidden name so the proof can introduce the remaining local context. -/
+partial def delabLiftedBinders {α : Type} [Inhabited α]
+    (finish : TSyntaxArray ``bracketedBinder → Term → DelabM α) : DelabM α :=
+  go {} #[]
+where
+  go (seen : NameSet) (binders : TSyntaxArray ``bracketedBinder) : DelabM α := do
+    let render := withOptions (pp.piBinderTypes.set · true) delab
+    let .forallE name domain _ kind ← getExpr | return ← finish binders (← render)
+    if name.hasMacroScopes || seen.contains name || domain.isOptParam || domain.isAutoParam then
+      return ← finish binders (← render)
+    let ty ← withBindingDomain render
+    let id := mkIdent name
+    let binder ← match kind with
+      | .default => `(bracketedBinderF| ($id : $ty))
+      | .implicit => `(bracketedBinderF| {$id : $ty})
+      | .strictImplicit => `(bracketedBinderF| ⦃$id : $ty⦄)
+      | .instImplicit => `(bracketedBinderF| [$id : $ty])
+    withBindingBody name <| go (seen.insert name) (binders.push binder)
+
 /-- Set an option value of any supported type. -/
 def setOption (opts : Options) (name : Name) (v : DataValue) : Options :=
   opts.insert name v

@@ -25,8 +25,16 @@ def verify_engine(command, imports, name, timeout):
         ('changed', 'verify_proof', {'formal_statement': statement,
                                     'content': declaration + 'True := trivial'}, False, [proof_name]),
     ]
+    typed = (f'{imports}\ntheorem eureka_smoke_local_type : True := by\n'
+             '  have h : (have P := True; P) := trivial\n  exact h')
+    data = (f'{imports}\ntheorem eureka_smoke_local_value : True := by\n'
+            '  have localCount := (2 : Nat)\n  trivial')
     bad_input = {'id': 'fractional', 'tool': 'check', 'args': {'content': complete, 'verbosity': 1.5}}
     requests = [bad_input, *({'id': key, 'tool': tool, 'args': args} for key, tool, args, _, _ in cases)]
+    requests.extend([
+        {'id': 'erase', 'tool': 'have2sorry', 'args': {'content': typed}},
+        {'id': 'lift', 'tool': 'have2lemma', 'args': {'content': data, 'reconstruct_callsite': True}},
+    ])
     transcript = ''.join(json.dumps(request) + '\n' for request in requests)
     output = subprocess.check_output(command, input=transcript, text=True, timeout=timeout)
     ready, *responses = map(json.loads, output.splitlines())
@@ -34,7 +42,7 @@ def verify_engine(command, imports, name, timeout):
         raise ValueError(f'Unexpected Engine greeting: {ready}')
     if len(responses) != len(requests):
         raise ValueError(f'Expected {len(requests)} Engine responses, received {len(responses)}')
-    invalid, *proofs = responses
+    invalid, *proofs, erased, lifted = responses
     if invalid != {'id': 'fractional', 'result': {'user_error': 'invalid args: verbosity: Nat expected'}}:
         raise ValueError(f'Unexpected Engine argument validation: {invalid}')
     for (key, _, _, okay, failed), response in zip(cases, proofs):
@@ -43,6 +51,19 @@ def verify_engine(command, imports, name, timeout):
             raise ValueError(f'Unexpected Engine proof result for {key}: {response}')
         if key == 'valid' and result.get('content') != complete + '\n':
             raise ValueError('Engine checked a different source or import header than the bundled proof')
+
+    for response, key, expected in [
+        (erased, 'erase', {'content': typed.replace(':= trivial', ':= sorry') + '\n'}),
+        (lifted, 'lift', {'content': data + '\n', 'lemma_names': []}),
+    ]:
+        result = response.get('result', {})
+        if (response.get('id') != key or any(result.get(field) != value for field, value in expected.items())
+                or result.get('lean_messages', {}).get('errors') != []
+                or result.get('tool_messages', {}).get('errors') != []):
+            raise ValueError(f'Unexpected Engine transformation for {key}: {response}')
+    warnings = lifted['result']['tool_messages'].get('warnings', [])
+    if not any('data-valued goal' in warning for warning in warnings):
+        raise ValueError('Engine did not report the skipped data-valued goal')
 
 
 def verify(image, family, name=None):

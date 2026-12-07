@@ -48,17 +48,17 @@ local context holding the variables and the rewritten expressions. -/
 def abstractSorried (env : Environment) (sorried : Array Name) (es : Array Expr) : MetaM (LocalContext × Array Expr) := do
   let mut lctx ← getLCtx
   let mut subst : Array (Name × Expr) := #[]
+  let rewrite (bindings : Array (Name × Expr)) (e : Expr) : Expr := e.replace fun
+    | .const c _ => (bindings.find? (·.1 == c)).map (·.2)
+    | _ => none
   for n in sorried do
     let some ci := env.find? n | continue
     -- Only non-polymorphic constants can become variables; others stay constants.
     if !ci.levelParams.isEmpty then continue
     let fvarId ← mkFreshFVarId
-    lctx := lctx.mkLocalDecl fvarId n ci.type
+    lctx := lctx.mkLocalDecl fvarId n (rewrite subst ci.type)
     subst := subst.push (n, .fvar fvarId)
-  let rewrite (e : Expr) : Expr := e.replace fun
-    | .const c _ => (subst.find? (·.1 == c)).map (·.2)
-    | _ => none
-  return (lctx, es.map rewrite)
+  return (lctx, es.map (rewrite subst))
 
 /-- Are the two types the same, up to `use_def_eq`? Both are checked in `env` (the candidate's
 environment), with the sorried definitions of the statement treated as opaque variables. -/
@@ -80,40 +80,42 @@ def ppIn (env : Environment) (opts : Options) (e : Expr) : IO String := do
     return (← ppExpr e).pretty
 
 /-- The negation of a theorem statement for `verify_negation`: sorried definitions that occur
-directly in the type are universally quantified, in declaration order. -/
+in the type or its answer binders are universally quantified, in declaration order. -/
 def negatedType (env : Environment) (opts : Options) (sorried : Array Name) (type : Expr) : IO Expr := do
   runMetaIn env opts do
-    let occurring := sorried.filter fun n => (type.find? fun e => e.isConstOf n).isSome
-    let (lctx, es) ← abstractSorried env occurring #[type]
+    let (lctx, es) ← abstractSorried env sorried #[type]
     let body := mkNot es[0]!
     withLCtx lctx (← getLocalInstances) do
-      let fvars := occurring.filterMap fun n => lctx.findFromUserName? n |>.map (.fvar ·.fvarId)
-      mkForallFVars fvars body
+      let fvars := sorried.filterMap fun n => lctx.findFromUserName? n |>.map (.fvar ·.fvarId)
+      mkForallFVars fvars body (usedOnly := true)
 
 /-- Compare one required declaration against the candidate. Returns tool errors. -/
 def compareDecl (envC : Environment) (opts : Options) (useDefEq : Bool) (sorried : Array Name)
     (req : Required) (cand? : Option Required) (negate : Bool) : IO (Array String) := do
   let n := req.decl.userName
-  let some cand := cand? | return #[s!"Missing required declaration '{n}'"]
   if negate && req.sorriedDef then return #[]
+  let some cand := cand? | return #[s!"Missing required declaration '{n}'"]
   if req.decl.syn.kind != cand.decl.syn.kind && !(req.decl.syn.kind == "theorem" && cand.decl.syn.kind == "theorem") then
     return #[s!"Kind mismatch for '{n}': candidate has {kindWord cand.decl} but expected {kindWord req.decl}"]
   -- Instantiate the candidate's universe parameters with the statement's names.
+  let what := if req.decl.syn.isTheorem then "Theorem" else "Definition"
   if req.info.levelParams.length != cand.info.levelParams.length then
-    return #[s!"Theorem '{n}' does not match expected signature: universe parameters differ"]
+    return #[s!"{what} '{n}' does not match expected signature: universe parameters differ"]
   let levels := req.info.levelParams.map Level.param
   let candType := cand.info.instantiateTypeLevelParams levels
-  let expectedType ← if negate then negatedType envC opts sorried req.info.type else pure req.info.type
+  let expectedType ← if negate && req.decl.syn.isTheorem then
+    negatedType req.decl.env opts sorried req.info.type
+  else pure req.info.type
   if !(← typesMatch envC opts useDefEq sorried expectedType candType) then
-    let what := if req.decl.syn.isTheorem then "Theorem" else "Definition"
     return #[s!"{what} '{n}' does not match expected signature: expected type {← ppIn envC opts expectedType}, got {← ppIn envC opts candType}"]
   -- Definitions must have the same value, unless the statement left them as sorry.
   match req.info, cand.info with
-  | .defnInfo rv, .defnInfo cv =>
+  | .defnInfo _, .defnInfo _ | .opaqueInfo _, .opaqueInfo _ =>
     if !req.sorriedDef then
-      let candValue := cand.info.instantiateValueLevelParams! levels
-      if !(← typesMatch envC opts useDefEq sorried rv.value candValue) then
-        return #[s!"Definition '{n}' does not match expected signature: expected value {← ppIn envC opts rv.value}, got {← ppIn envC opts cv.value}"]
+      let expected := req.info.value! (allowOpaque := true)
+      let actual := (cand.info.value! (allowOpaque := true)).instantiateLevelParams cand.info.levelParams levels
+      if !(← typesMatch envC opts useDefEq sorried expected actual) then
+        return #[s!"Definition '{n}' does not match expected signature: expected value {← ppIn envC opts expected}, got {← ppIn envC opts actual}"]
   | .inductInfo rv, .inductInfo cv =>
     if rv.ctors != cv.ctors || rv.numParams != cv.numParams || rv.numIndices != cv.numIndices then
       return #[s!"Definition '{n}' does not match expected signature: constructors differ"]
@@ -137,7 +139,7 @@ structure VerifyOutcome where
 /-- Run the comparison of every statement declaration plus the candidate validation. -/
 def verifyAgainst (pc : Processed) (formal : Array Required) (candidate : Array Required)
     (candDecls : Array Decl) (opts : Options) (useDefEq : Bool) (sorried : Array Name)
-    (permitted : Array Name) (allowedAxioms : Array String) (negate : Bool) : IO VerifyOutcome := do
+    (reports : Array DeclReport) (negate : Bool) : IO VerifyOutcome := do
   let envC := pc.state.env
   let mut tool : Msgs := {}
   let mut failed : Array Name := #[]
@@ -148,7 +150,6 @@ def verifyAgainst (pc : Processed) (formal : Array Required) (candidate : Array 
       tool := tool.error e
     if !errs.isEmpty then failed := failed.push req.decl.userName
   -- Every declaration of the candidate must be complete.
-  let reports ← reportDecls pc candDecls allowedAxioms permitted
   for w in validationMessages reports do
     tool := tool.error w
   for r in reports do
@@ -160,15 +161,14 @@ def verifyAgainst (pc : Processed) (formal : Array Required) (candidate : Array 
   let failedStrs := (failed.foldl (fun (acc : Array Name) n => if acc.contains n then acc else acc.push n) #[]).map toString
   return { okay, toolMsgs := tool, failed := failedStrs }
 
-/-- Axiom patterns allowed by the request's options. -/
-def allowedAxiomPatterns (allowBvDecide : Bool) (allowStatementAxioms : Bool) (formal : Array Required) : Array String := Id.run do
-  let mut out : Array String := #[]
-  if allowBvDecide then
-    out := out ++ #["Lean.ofReduceBool", "*.bv_decide*", "*bvDecide*", "Std.Tactic.BVDecide.*"]
-  if allowStatementAxioms then
-    for r in formal do
-      if r.decl.syn.kind == "axiom" then out := out.push (toString r.decl.userName)
-  return out
+/-- A proof may rely on a candidate axiom only when the statement declares its exact signature. -/
+private def matchingStatementAxioms (formal candidate : Array Required) : Array Name :=
+  formal.filterMap fun r => do
+    guard (r.decl.syn.kind == "axiom")
+    let c ← candidate.find? fun c => c.decl.userName == r.decl.userName && c.decl.syn.kind == "axiom"
+    guard (r.info.levelParams.length == c.info.levelParams.length)
+    guard (r.info.type == c.info.instantiateTypeLevelParams (r.info.levelParams.map Level.param))
+    return c.name
 
 def verifyProof (base : BaseEnv) (args : Json) (cancelTk? : Option IO.CancelToken) : EngineM Json := do
   let t0 ← tryIO nowMs
@@ -205,12 +205,19 @@ def verifyProof (base : BaseEnv) (args : Json) (cancelTk? : Option IO.CancelToke
   let candDecls ← tryIO (collectDecls pc)
   let candidate ← tryIO (requiredDecls pc candDecls)
   let sorried := formal.filter (·.sorriedDef) |>.map (·.name)
-  let allowed := allowedAxiomPatterns allowBvDecide allowStatementAxioms formal
   let td0 ← tryIO nowMs
-  let outcome ← tryIO <| verifyAgainst pc formal candidate candDecls pc.opts useDefEq sorried permittedNames allowed false
+  let assumptions := if allowStatementAxioms then matchingStatementAxioms formal candidate else #[]
+  let patterns := if allowBvDecide then #["Lean.ofReduceBool", "*.bv_decide*", "*bvDecide*", "Std.Tactic.BVDecide.*"] else #[]
+  let reports ← tryIO (reportDecls pc candDecls patterns permittedNames assumptions)
+  -- A statement axiom may be omitted. If the candidate reuses its name for a
+  -- definition or theorem, compare the declarations so it cannot specialize the assumption.
+  let obligations := formal.filter fun r =>
+    r.decl.syn.kind != "axiom" || candidate.any fun c =>
+      c.decl.userName == r.decl.userName && c.decl.syn.kind != "axiom"
+  let outcome ← tryIO <| verifyAgainst pc obligations candidate candDecls pc.opts useDefEq sorried reports false
   let negation? ←
     if verifyNegation then
-      let neg ← tryIO <| verifyAgainst pc formal candidate candDecls pc.opts useDefEq sorried permittedNames allowed true
+      let neg ← tryIO <| verifyAgainst pc obligations candidate candDecls pc.opts useDefEq sorried reports true
       pure (some neg)
     else pure none
   let td1 ← tryIO nowMs

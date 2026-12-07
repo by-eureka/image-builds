@@ -1,0 +1,24 @@
+{
+  "requiredValues": {
+    "content": "theorem answer : True := trivial",
+    "formal_statement": "theorem answer : True := by sorry",
+    "documents": ["theorem answer : True := trivial"],
+    "declarations": {"answer": "renamed"}
+  },
+  "gatewayOnly": ["environment", "use_comparator"],
+  "types": {
+    "text": {"value": 7, "error": "String expected"},
+    "textarea": {"value": 7, "error": "String expected"},
+    "textarea_list": {"value": ["theorem answer : True := trivial", false], "error": "List[String] expected", "http": "List of strings expected"},
+    "checkbox": {"value": "false", "error": "Bool expected", "http": "Boolean expected"},
+    "list": {"value": ["answer", false], "error": "List[String] expected"},
+    "number": {"value": 1.5, "error": "Nat expected"}
+  },
+  "fields": {
+    "indices": {"value": [0, 1.5], "error": "List[Int] expected"},
+    "timeout_seconds": {"value": "1", "error": "Float expected", "http": "Number expected"},
+    "declarations": {"value": {"answer": 7}, "error": "Dict[String, String] expected"},
+    "global_options": {"value": {"maxRecDepth": 1.5}, "error": "option 'maxRecDepth' expects a natural number"},
+    "delab_options": {"value": {"pp.explicit": 1}, "error": "option 'pp.explicit' has the wrong type"}
+  }
+}

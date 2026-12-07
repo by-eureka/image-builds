@@ -12,11 +12,13 @@ runs:
           echo "engine/SOURCE_COMMIT must contain a full Engine commit hash." >&2
           exit 1
         fi
-        upstream=$(gh api "repos/by-eureka/eureka-engine/contents?ref=$revision" \
-          --jq '.[] | select(.name == "lean" and .type == "dir") | .sha')
-        vendored=$(git rev-parse HEAD:engine/lean)
-        if [[ "$vendored" != "$upstream" ]]; then
-          echo "engine/lean has tree $vendored. Engine $revision has Lean tree $upstream." >&2
-          exit 1
-        fi
-        echo "Matched Engine $revision and vendored Lean tree $vendored."
+        tree=$(gh api "repos/by-eureka/eureka-engine/git/trees/$revision?recursive=1")
+        for path in lean gateway/tools.json tests/contracts/invalid-tool-inputs.json; do
+          upstream=$(jq -er --arg path "$path" '.tree[] | select(.path == $path) | .sha' <<< "$tree")
+          vendored=$(git rev-parse "HEAD:engine/$path")
+          if [[ "$vendored" != "$upstream" ]]; then
+            echo "engine/$path has Git object $vendored. Engine $revision has $upstream." >&2
+            exit 1
+          fi
+          echo "Matched Engine $revision and $path at $vendored."
+        done
