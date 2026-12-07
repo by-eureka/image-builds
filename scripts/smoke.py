@@ -25,15 +25,19 @@ def verify_engine(command, imports, name, timeout):
         ('changed', 'verify_proof', {'formal_statement': statement,
                                     'content': declaration + 'True := trivial'}, False, [proof_name]),
     ]
-    requests = ''.join(json.dumps({'id': key, 'tool': tool, 'args': args}) + '\n'
-                       for key, tool, args, _, _ in cases)
-    output = subprocess.check_output(command, input=requests, text=True, timeout=timeout)
+    bad_input = {'id': 'fractional', 'tool': 'check', 'args': {'content': complete, 'verbosity': 1.5}}
+    requests = [bad_input, *({'id': key, 'tool': tool, 'args': args} for key, tool, args, _, _ in cases)]
+    transcript = ''.join(json.dumps(request) + '\n' for request in requests)
+    output = subprocess.check_output(command, input=transcript, text=True, timeout=timeout)
     ready, *responses = map(json.loads, output.splitlines())
     if ready.get('event') != 'ready' or (name and ready.get('environment') != name):
         raise ValueError(f'Unexpected Engine greeting: {ready}')
-    if len(responses) != len(cases):
-        raise ValueError(f'Expected {len(cases)} Engine responses, received {len(responses)}')
-    for (key, _, _, okay, failed), response in zip(cases, responses):
+    if len(responses) != len(requests):
+        raise ValueError(f'Expected {len(requests)} Engine responses, received {len(responses)}')
+    invalid, *proofs = responses
+    if invalid != {'id': 'fractional', 'result': {'user_error': 'invalid args: verbosity: Nat expected'}}:
+        raise ValueError(f'Unexpected Engine argument validation: {invalid}')
+    for (key, _, _, okay, failed), response in zip(cases, proofs):
         result = response.get('result', {})
         if response.get('id') != key or result.get('okay') is not okay or result.get('failed_declarations') != failed:
             raise ValueError(f'Unexpected Engine proof result for {key}: {response}')

@@ -4,6 +4,7 @@
 name = "EurekaEngine"
 version = "0.1.0"
 defaultTargets = ["engine-worker"]
+testDriver = "argumentTests"
 
 [[lean_lib]]
 name = "EurekaEngine"
@@ -12,3 +13,7 @@ name = "EurekaEngine"
 name = "engine-worker"
 root = "Main"
 supportInterpreter = true
+
+[[lean_exe]]
+name = "argumentTests"
+root = "Tests.Arguments"
