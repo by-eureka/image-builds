@@ -92,17 +92,23 @@ def bool (args : Json) (k : String) (d : Bool) : EngineM Bool := do
   | some (.bool b) => return b
   | some _ => invalid k "Bool"
 
+/-- A JSON number is a signed mantissa divided by a power of ten.
+Discard decimal places only when every discarded digit is zero. -/
+private def exactInt? (n : JsonNumber) : Option Int := Id.run do
+  let mut value := n.mantissa
+  if value == 0 then return some 0
+  for _ in [:n.exponent] do
+    if value % 10 != 0 then return none
+    value := value / 10
+  return some value
+
 def nat (args : Json) (k : String) (d : Nat) : EngineM Nat := do
   match field? args k with
   | none => return d
   | some (.num n) =>
-    if n.exponent == 0 && n.mantissa ≥ 0 then return n.mantissa.toNat
-    else match n.toString.toNat? with
-      | some v => return v
-      | none =>
-        -- Accept floats like 1.0; JSON numbers may carry exponents.
-        let f := n.toFloat
-        if f ≥ 0 then return f.toUInt64.toNat else invalid k "Nat"
+    match exactInt? n with
+    | some (.ofNat v) => return v
+    | _ => invalid k "Nat"
   | some _ => invalid k "Nat"
 
 def float (args : Json) (k : String) (d : Float) : EngineM Float := do
@@ -127,10 +133,9 @@ def intList? (args : Json) (k : String) : EngineM (Option (Array Int)) := do
   | some (.arr xs) =>
     let ys ← xs.mapM fun
       | .num n =>
-        if n.exponent == 0 then pure n.mantissa
-        else match n.toString.toInt? with
-          | some v => pure v
-          | none => invalid k "List[Int]"
+        match exactInt? n with
+        | some v => pure v
+        | none => invalid k "List[Int]"
       | _ => invalid k "List[Int]"
     return some ys
   | some _ => invalid k "List[Int]"
@@ -164,11 +169,13 @@ def options (args : Json) (k : String) (onlyPP : Bool := false) : EngineM Option
       match decl.defValue, v with
       | .ofBool _, .bool b => opts := setOption opts name (.ofBool b)
       | .ofNat _, .num n =>
-        if n.exponent == 0 && n.mantissa ≥ 0 then opts := setOption opts name (.ofNat n.mantissa.toNat)
-        else userError s!"invalid args: {k}: option '{key}' expects a natural number"
+        let some (.ofNat v) := exactInt? n
+          | userError s!"invalid args: {k}: option '{key}' expects a natural number"
+        opts := setOption opts name (.ofNat v)
       | .ofInt _, .num n =>
-        if n.exponent == 0 then opts := setOption opts name (.ofInt n.mantissa)
-        else userError s!"invalid args: {k}: option '{key}' expects an integer"
+        let some v := exactInt? n
+          | userError s!"invalid args: {k}: option '{key}' expects an integer"
+        opts := setOption opts name (.ofInt v)
       | .ofString _, .str s => opts := setOption opts name (.ofString s)
       | .ofName _, .str s => opts := setOption opts name (.ofName s.toName)
       | .ofSyntax _, _ => userError s!"invalid args: {k}: option '{key}' cannot be set here"

@@ -148,7 +148,9 @@ class EngineSmoke(unittest.TestCase):
             if "--entrypoint" in command:
                 self.assertEqual(command[-4:], ["--entrypoint", "cat", "fixture", "/project/.engine-imports"])
                 return "import Init\n"
-            cases = list(map(json.loads, kwargs["input"].splitlines()))
+            invalid, *cases = map(json.loads, kwargs["input"].splitlines())
+            self.assertEqual(invalid, {"id": "fractional", "tool": "check",
+                                       "args": {**cases[0]["args"], "verbosity": 1.5}})
             self.assertEqual([r["id"] for r in cases], list(expected))
             self.assertEqual([r["tool"] for r in cases], ["check"] * 3 + ["verify_proof"] * 3)
             self.assertTrue(all(r["args"]["content"].startswith("import Init\n") for r in cases))
@@ -159,6 +161,7 @@ class EngineSmoke(unittest.TestCase):
             self.assertNotEqual(payloads["changed"]["formal_statement"], payloads["changed"]["content"])
             self.assertEqual(kwargs["timeout"], 480)
             return "\n".join(json.dumps(r) for r in [{"event": "ready", "environment": "core"},
+                        {"id": "fractional", "result": {"user_error": "invalid args: verbosity: Nat expected"}},
                         *[{"id": key, "result": {"okay": okay, "failed_declarations": failures,
                                                  "content": payloads[key]["content"] + "\n"}}
                           for key, (okay, failures) in expected.items()]])
