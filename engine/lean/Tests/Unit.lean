@@ -12,7 +12,8 @@ import Tests.Selection
 import Tests.Source
 import Tests.Worker
 
-def main : IO Unit := do
+def main (args : List String) : IO Unit := do
+  if args.head? == some "--strict-request" then return ← Tests.strictPeer args
   Tests.arguments
   Tests.checkOptions
   Tests.deadlines
@@ -29,7 +30,9 @@ def main : IO Unit := do
   let (header, _, _) ← Lean.Parser.parseHeader (Lean.Parser.mkInputContext "import Init\n" "-")
   let base : EurekaEngine.BaseEnv := { env, name := "core", headerText := "import Init", imports := Lean.Elab.headerToImports header }
   Tests.checkDiagnostics base
+  Tests.importHandling base
   Tests.workerRequests base
+  Tests.strictRequests base
   Tests.workerStartup base
   Tests.workerPipeFailures base
   Tests.toolDispatch env

@@ -11,6 +11,10 @@ open Lean
 
 namespace EurekaEngine
 
+/-- Exit without flushing stdin while the parent-pipe watcher is blocked in a read. -/
+def exitStrictWorker (status : UInt8) : IO Unit := IO.Process.forceExit status
+
+
 /-- A raw byte position into a source string. -/
 abbrev RawPos := String.Pos.Raw
 

@@ -15,7 +15,9 @@ class WorkerProtocol(unittest.TestCase):
         def reply(key, okay, declarations):
             return {"id": key, "result": {"okay": okay, "failed_declarations": declarations}}
 
-        replies = [reply("valid", True, []), reply("invalid", False, failed), reply("incomplete", True, failed),
+        explicit = reply("explicit", True, [])
+        explicit["result"]["content"] = "import Lean.Environment\ntheorem eureka_smoke_env (e : Lean.Environment) : e = e := rfl\n"
+        replies = [reply("valid", True, []), reply("invalid", False, failed), reply("incomplete", True, failed), explicit,
                    reply("verified", True, []), reply("placeholder", False, failed), reply("changed", False, failed)]
         source = "import Init\ntheorem eureka_smoke_add : 1 + 1 = 2 := by decide\n"
         replies[0]["result"]["content"] = source
@@ -36,8 +38,9 @@ class WorkerProtocol(unittest.TestCase):
             ("argument validation", [ready, dict(rejected, id="other"), *replies]),
             ("different source or import header", [ready, rejected, different, *replies[1:]]),
             ("different source or import header", [ready, rejected, reply("valid", True, []), *replies[1:]]),
+            ("different source or import header", [ready, rejected, *replies[:3], reply("explicit", True, []), *replies[4:]]),
             ("greeting", [dict(ready, environment="other"), rejected, *replies]),
-            ("Expected 9", [ready, rejected, *replies[:-1]]),
+            ("Expected 10", [ready, rejected, *replies[:-1]]),
             ("result for changed", [ready, rejected, *replies[:-1], reply("changed", True, failed)]),
             ("result for valid", [ready, rejected, replies[1], replies[0], *replies[2:]]),
             ("result for invalid", [ready, rejected, replies[0], {"id": "invalid", "result": {"okay": False}}, *replies[2:]]),
