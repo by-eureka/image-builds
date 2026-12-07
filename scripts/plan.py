@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -16,8 +17,14 @@ REPOSITORIES = {'beam': 'debganguly/lean-beam', 'engine': 'debganguly/eureka-eng
 
 def fingerprint(family, name, args, sdks):
     digest = hashlib.sha256(json.dumps([family, name, args, sdks], sort_keys=True).encode())
-    for path in sorted((ROOT / family).rglob('*')):
-        if path.is_file() and '__pycache__' not in path.parts and path.suffix != '.pyc' and path.name != 'environments.json':
+    inputs = []
+    for directory, children, files in os.walk(ROOT / family):
+        parent = Path(directory)
+        children[:] = [child for child in children
+                       if child != '__pycache__' and parent / child != ROOT / 'engine/lean/.lake']
+        inputs.extend(parent / name for name in files if not name.endswith('.pyc') and name != 'environments.json')
+    for path in sorted(inputs):
+        if path.is_file():
             digest.update(str(path.relative_to(ROOT)).encode() + b'\0' + path.read_bytes())
     # Include the release gates so an upgraded proof test also runs on cached versions.
     for filename in ['plan.py', 'release.py', 'smoke.py']:
