@@ -18,6 +18,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Verify the source revision for the Engine image
+        if: matrix.runner == 'ubuntu-24.04'
+        uses: ./.github/actions/check-engine-source
       - name: Lint workflow definitions
         if: matrix.runner == 'ubuntu-24.04'
         run: |
@@ -79,6 +82,7 @@ jobs:
           variant=$(python3 ../docker/compat-variant.py "$LEAN_VERSION")
           cp "compat/$variant/Compat.lean" EurekaEngine/Compat.lean
           lake build
+          lake test
           LEAN_SYSROOT="$(lean --print-prefix)" PYTHONPATH=../../scripts python3 - <<'PYTHON'
           from smoke import verify_engine
           worker = [".lake/build/bin/engine-worker", "--name", "compat", "--imports", "import Init"]

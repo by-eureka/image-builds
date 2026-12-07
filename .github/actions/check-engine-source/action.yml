@@ -1,0 +1,22 @@
+name: Check the vendored Engine worker
+description: Compare the committed Lean source tree to the Engine revision recorded by the image recipe.
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        revision=$(git show HEAD:engine/SOURCE_COMMIT)
+        if ! [[ "$revision" =~ ^[0-9a-f]{40}$ ]]; then
+          echo "engine/SOURCE_COMMIT must contain a full Engine commit hash." >&2
+          exit 1
+        fi
+        upstream=$(gh api "repos/by-eureka/eureka-engine/contents?ref=$revision" \
+          --jq '.[] | select(.name == "lean" and .type == "dir") | .sha')
+        vendored=$(git rev-parse HEAD:engine/lean)
+        if [[ "$vendored" != "$upstream" ]]; then
+          echo "engine/lean has tree $vendored. Engine $revision has Lean tree $upstream." >&2
+          exit 1
+        fi
+        echo "Matched Engine $revision and vendored Lean tree $vendored."
