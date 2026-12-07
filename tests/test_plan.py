@@ -61,6 +61,25 @@ class ReleasePlan(unittest.TestCase):
         (self.root / "scripts/smoke.py").write_text("stricter proof check")
         self.assertNotEqual(identify(args, {"amd64": "a"}), updated)
 
+    def test_engine_build_key_ignores_local_lake_outputs_and_tracks_worker_source(self):
+        project = self.root / "engine/lean"
+        project.mkdir()
+        source = project / "Main.lean"
+        source.write_text("def version := 1")
+        def build_key():
+            return plan.fingerprint("engine", "lean-4.35.0", {}, {})
+        clean_key = build_key()
+        (project / "missing-source").symlink_to("missing.lean")
+        self.assertEqual(build_key(), clean_key)
+        worker = project / ".lake/build/bin/engine-worker"
+        worker.parent.mkdir(parents=True)
+        worker.write_bytes(b"local arm64 build")
+        self.assertEqual(build_key(), clean_key)
+        worker.write_bytes(b"local x64 build")
+        self.assertEqual(build_key(), clean_key)
+        source.write_text("def version := 2")
+        self.assertNotEqual(build_key(), clean_key)
+
     def test_beam_selection_preserves_qualification_and_chooses_the_latest_stable_mathlib(self):
         rows = [beam_row("v4.9.0", MATHLIB), beam_row("v4.11.0-rc1", MATHLIB),
                 beam_row("v4.10.2", MATHLIB), beam_row("nightly-2026-01-01"), beam_row("v4.12.0")]
