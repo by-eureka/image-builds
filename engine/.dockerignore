@@ -5,3 +5,4 @@
 !docker/entrypoint.sh
 !docker/prepare-project.py
 !docker/Dockerfile.env
+lean/.lake/

@@ -34,6 +34,9 @@ jobs:
           python3 -m unittest discover -s tests
           docker version --format '{{.Server.Version}} {{.Server.Arch}}'
           df -h /
+      - name: Verify the Engine Docker context with a local Lake build
+        if: matrix.runner == 'ubuntu-24.04'
+        run: python3 tests/integration/engine_context.py
       - name: Exercise image promotion and rollback in a disposable registry
         if: matrix.runner == 'ubuntu-24.04'
         run: python3 tests/integration/registry.py
