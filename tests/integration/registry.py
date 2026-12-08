@@ -42,7 +42,7 @@ def local_registry():
             try:
                 with urlopen(f'http://{address}/v2/', timeout=2):
                     break
-            except URLError:
+            except (URLError, ConnectionResetError, TimeoutError):
                 if time.monotonic() >= deadline:
                     raise
                 time.sleep(0.1)
