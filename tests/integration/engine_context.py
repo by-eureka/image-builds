@@ -16,8 +16,12 @@ if __name__ == "__main__":
         source = context / "lean/Main.lean"
         shutil.copyfile(ENGINE / "lean/Main.lean", source)
         shutil.copyfile(ENGINE / ".dockerignore", context / ".dockerignore")
+        installer = ENGINE / "docker/apt-install.sh"
+        (context / "docker").mkdir()
+        shutil.copyfile(installer, context / "docker" / installer.name)
         subprocess.run(["docker", "buildx", "build", "--network=none", "-f", "-",
                         "--output", f"type=local,dest={output}", str(context)],
                        input="FROM scratch\nCOPY . /\n", text=True, check=True)
         assert (output / "lean/Main.lean").read_bytes() == source.read_bytes(), "worker source missing"
+        assert (output / "docker" / installer.name).read_bytes() == installer.read_bytes(), "package installer missing"
         assert not (output / "lean/.lake").exists(), "local Lake artifacts reached the build context"
