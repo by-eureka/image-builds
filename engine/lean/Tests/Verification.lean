@@ -282,6 +282,46 @@ def verifyRepairedHygienicValues (env : Environment) : IO Unit := do
         (error.splitOn "does not match expected signature").length == 2) do
       throw <| IO.userError s!"the generated {kind} changed its signature: {changedType}"
 
+def verifyGeneratedInvocationGroups (env : Environment) : IO Unit := do
+  let header := r#"namespace Groups
+macro "answer " label:ident " withValue " value:term : command =>
+  `(opaque hidden : Nat := $value)
+"#
+  let source (body : String) := header ++ body ++ "end Groups\n"
+  -- Lean gives α and «α» the same identifier value. Their invocation syntax still differs.
+  let formal := source ("answer α withValue (by sorry)\nanswer «α» withValue (by exact 4)\n" ++
+    "answer α withValue (by exact 8)\n")
+  let first := "answer «α» withValue 4\n"
+  let good := first ++ "answer α    withValue 1\nanswer α withValue 8\n"
+  let missing := #["Groups.hidden", "Groups.hidden._generated_2"]
+  for (body, failed, expected) in [
+      (good, #[], #[]),
+      (first ++ "answer α withValue 8\nanswer α withValue 1\n",
+        #["Groups.hidden._generated_2"],
+        #["Definition 'Groups.hidden._generated_2' does not match expected signature: " ++
+          "expected value 8, got 1"]),
+      (first ++ "answer α withValue 1\n", missing,
+        missing.map fun name => s!"Missing required declaration '{name}'"),
+      (first ++ "answer α withValue 1\nanswer γ withValue 8\n", missing,
+        missing.map fun name => s!"Missing required declaration '{name}'"),
+      (first ++ "answer α withValue (by sorry)\nanswer α withValue 8\n",
+        #["Groups.hidden._generated_1"],
+        #["Declaration 'Groups.hidden._generated_1' is incomplete (uses 'sorry' or has errors)"]
+      )] do
+    let result ← verifySources env formal (source body)
+    expectVerdict result failed.isEmpty failed
+    let lean ← IO.ofExcept (result.getObjValAs? Msgs "lean_messages")
+    let tool ← IO.ofExcept (result.getObjValAs? Msgs "tool_messages")
+    unless lean.errors.isEmpty && tool.errors == expected do
+      throw <| IO.userError s!"unexpected generated invocation matching: {result}"
+
+  let keys := List.range 48
+  let formal := source <| String.join (keys.map fun n =>
+    s!"answer key{n} withValue (by exact {n})\n")
+  let reordered := source <| String.join (keys.reverse.map fun n =>
+    s!"answer key{n} withValue {n}\n")
+  expectVerdict (← verifySources env formal reordered) true #[]
+
 def verifyHygienicDeclarations (env : Environment) : IO Unit := do
   let statement := r#"open Lean
 macro "emitClaim " claim:ident : command => do

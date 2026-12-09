@@ -79,13 +79,21 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y elan
           elan toolchain install "$ELAN_TOOLCHAIN"
-      - name: Compile the selected compatibility module and check proof outcomes
+      - name: Compile the worker with the selected compatibility module
         working-directory: engine/lean
         run: |
           variant=$(python3 ../docker/compat-variant.py "$LEAN_VERSION")
           cp "compat/$variant/Compat.lean" EurekaEngine/Compat.lean
           lake build
-          lake test
+      - name: Compile the native test driver
+        working-directory: engine/lean
+        run: lake build unitTests
+      - name: Run native tests
+        working-directory: engine/lean
+        run: timeout --kill-after=15s 300s lake test
+      - name: Verify proof outcomes with the release client
+        working-directory: engine/lean
+        run: |
           LEAN_SYSROOT="$(lean --print-prefix)" PYTHONPATH=../../scripts python3 - <<'PYTHON'
           from smoke import verify_engine
           worker = [".lake/build/bin/engine-worker", "--name", "compat", "--imports", "import Init"]

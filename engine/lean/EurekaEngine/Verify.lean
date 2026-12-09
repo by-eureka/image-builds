@@ -235,18 +235,52 @@ structure VerifyOutcome where
   toolMsgs : Msgs
   failed : Array String
 
+private structure InvocationOrigin where
+  stem : Name
+  kind : String := ""
+  stx : Syntax
+  deriving BEq
+
+/-- Hash syntax without positions, as in Lean's structural equality.
+The map still compares the complete syntax, including raw and pre-resolved identifiers. -/
+private partial def invocationHash : Syntax → UInt64
+  | .missing => 0
+  | .atom _ value => mixHash 1 (hash value)
+  | .ident _ _ name _ => mixHash 2 (hash name)
+  | .node _ kind args =>
+    args.foldl (fun acc arg => mixHash acc (invocationHash arg)) (mixHash 3 (hash kind))
+
+private instance : Hashable InvocationOrigin where
+  hash key := mixHash (mixHash (hash key.stem) (hash key.kind)) (invocationHash key.stx)
+
+private abbrev InvocationGroups := Std.HashMap InvocationOrigin (List (Required × Nat))
+
+private def invocationOrigin (req : Required) : Option InvocationOrigin := do
+  let name := req.decl.userName
+  guard (req.decl.generated && name.hasMacroScopes)
+  return { stem := name.eraseMacroScopes, stx := req.decl.cmd.stx }
+
+private def groupInvocations (decls : Array Required)
+    (key : Required → Option InvocationOrigin) : InvocationGroups := Id.run do
+  let mut groups : InvocationGroups := {}
+  let mut next := 0
+  for req in decls do
+    let index := next
+    next := next + 1
+    let some origin := key req | continue
+    groups := groups.insert origin ((req, index) :: groups.getD origin [])
+  return groups
+
 /-- Match a changed hygienic name only when the same invocation identifies one
-declaration on either side. Syntax equality ignores source positions and whitespace. -/
-private def candidateDeclaration (formal candidate : Array Required) (req : Required) : Option Required := do
-  if let some exact := candidate.find? (·.decl.userName == req.decl.userName) then return exact
-  guard (req.decl.generated && req.decl.userName.hasMacroScopes)
-  let sameOrigin (other : Required) :=
-    other.decl.generated && other.decl.userName.hasMacroScopes &&
-    other.decl.userName.eraseMacroScopes == req.decl.userName.eraseMacroScopes &&
-    other.decl.cmd.stx == req.decl.cmd.stx
-  let #[matched] := candidate.filter sameOrigin | none
-  guard ((formal.filter sameOrigin).size == 1 &&
-    !formal.any (·.decl.userName == matched.decl.userName))
+declaration on either side and the candidate name belongs to no other obligation. -/
+private def candidateDeclaration (byName : Std.HashMap Name Required) (formalNames : NameSet)
+    (formalOrigins candidateOrigins : InvocationGroups)
+    (req : Required) : Option Required := do
+  if let some exact := byName[req.decl.userName]? then return exact
+  let origin ← invocationOrigin req
+  let [_] := formalOrigins.getD origin [] | none
+  let [(matched, _)] := candidateOrigins.getD origin [] | none
+  guard (!formalNames.contains matched.decl.userName)
   return matched
 
 private def hasHygienicBody (req : Required) : Bool :=
@@ -283,31 +317,39 @@ private def bodyInvocationShapes (decls : Array Required) : Std.HashMap Nat Synt
     if shape != cmd.stx then shapes := shapes.insert index shape
   return shapes
 
+private def bodyInvocationOrigin (shapes : Std.HashMap Nat Syntax) (req : Required) :
+    Option InvocationOrigin := do
+  guard (hasHygienicBody req)
+  let stx ← shapes[req.decl.cmd.index]?
+  return { stem := req.decl.userName.eraseMacroScopes, kind := req.decl.syn.kind, stx }
+
 /-- When a written body edit changes a scope number, compare occurrences of the same
 macro invocation in declaration order. Each matched candidate can satisfy one obligation. -/
 private def pairDeclarations (formal candidate obligations : Array Required) :
     Array (Required × Option Required) := Id.run do
-  let exact := obligations.map fun req => (req, candidateDeclaration formal candidate req)
-  let missing := Std.HashSet.ofArray (exact.filterMap fun (req, cand?) =>
-    if cand?.isNone && hasHygienicBody req then some req.name else none)
-  if missing.isEmpty then return exact
-  let formalShapes := bodyInvocationShapes formal
-  let candidateShapes := bodyInvocationShapes candidate
-  let aligned : Array (Option Required) := obligations.map fun req => do
-    guard (hasHygienicBody req)
-    let shape ← formalShapes[req.decl.cmd.index]?
-    let stem := req.decl.userName.eraseMacroScopes
-    let sharesOrigin (shapes : Std.HashMap Nat Syntax) (other : Required) :=
-      hasHygienicBody other && other.decl.syn.kind == req.decl.syn.kind &&
-        other.decl.userName.eraseMacroScopes == stem &&
-        shapes[other.decl.cmd.index]? == some shape
-    let original := obligations.filter (sharesOrigin formalShapes)
-    guard (original.any (fun other => missing.contains other.name))
-    let edited := candidate.filter (sharesOrigin candidateShapes)
-    guard (original.size == edited.size)
-    let index ← original.findIdx? (·.name == req.name)
-    edited[index]?
-  -- Scope numbers can be reused by a different occurrence when an earlier body changes.
+  let mut byName : Std.HashMap Name Required := {}
+  for req in candidate do
+    byName := byName.insertIfNew req.decl.userName req
+  let formalNames := formal.foldl (init := ({} : NameSet)) fun names req =>
+    names.insert req.decl.userName
+  let formalOrigins := groupInvocations formal invocationOrigin
+  let candidateOrigins := groupInvocations candidate invocationOrigin
+  let exact := obligations.map fun req =>
+    (req, candidateDeclaration byName formalNames formalOrigins candidateOrigins req)
+  if !obligations.any hasHygienicBody then return exact
+  let formalGroups :=
+    groupInvocations obligations (bodyInvocationOrigin (bodyInvocationShapes formal))
+  let candidateGroups :=
+    groupInvocations candidate (bodyInvocationOrigin (bodyInvocationShapes candidate))
+  let mut aligned : Array (Option Required) := Array.replicate obligations.size none
+  for (key, original) in formalGroups.toList do
+    let edited := candidateGroups.getD key []
+    if original.length != edited.length then continue
+    -- Both lists were collected in reverse declaration order.
+    for ((_, i), (req, _)) in original.zip edited do
+      aligned := aligned.set! i (some req)
+  -- A scope number can belong to a different invocation after a move or a body edit,
+  -- even when every original kernel name is present in the candidate.
   let reserved := Std.HashSet.ofArray (aligned.filterMap (fun matched => matched.map (·.name)))
   return (exact.zip aligned).map fun ((req, cand?), matched?) =>
     (req, matched?.or (cand?.filter (fun cand => !reserved.contains cand.name)))
