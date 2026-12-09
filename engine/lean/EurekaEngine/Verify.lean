@@ -4,14 +4,14 @@ Eureka Engine: `verify_proof`.
 Elaborates the formal statement and the candidate separately on the same imports,
 then checks that every declaration of the statement is provided by the candidate
 with the same kind and type (and value, for definitions that are not sorried),
-that the candidate's declarations are complete (no sorry, no disallowed axioms,
-no unsafe code), and optionally whether the candidate proves the negation.
+that structure projections match, and that the candidate's declarations are complete
+(no sorry, disallowed axioms, or unsafe code). Optionally checks if the candidate proves the negation.
 -/
 import Lean
 import EurekaEngine.Compat
 import EurekaEngine.Util
 import EurekaEngine.Frontend
-import EurekaEngine.Decls
+import EurekaEngine.ElaboratedDecls
 import EurekaEngine.Check
 
 open Lean Elab Meta
@@ -43,60 +43,148 @@ def requiredDecls (p : Processed) (decls : Array Decl) : IO (Array Required) := 
 /-- Kind word of a constant, for "Kind mismatch" messages. -/
 def kindWord (d : Decl) : String := d.syn.kind
 
-/-- Replace the sorried definitions by free variables so neither side unfolds them. Returns the
-local context holding the variables and the rewritten expressions. -/
-def abstractSorried (env : Environment) (sorried : Array Name) (es : Array Expr) : MetaM (LocalContext × Array Expr) := do
-  let mut lctx ← getLCtx
-  let mut subst : Array (Name × Expr) := #[]
-  let rewrite (bindings : Array (Name × Expr)) (e : Expr) : Expr := e.replace fun
-    | .const c _ => (bindings.find? (·.1 == c)).map (·.2)
-    | _ => none
-  for n in sorried do
-    let some ci := env.find? n | continue
-    -- Only non-polymorphic constants can become variables; others stay constants.
-    if !ci.levelParams.isEmpty then continue
-    let fvarId ← mkFreshFVarId
-    lctx := lctx.mkLocalDecl fvarId n (rewrite subst ci.type)
-    subst := subst.push (n, .fvar fvarId)
-  return (lctx, es.map (rewrite subst))
+/-- Follow transparent local definitions to the answers that can become variables. Imported
+declarations and fixed opaque constants stay folded. Cache results across the file's definitions. -/
+private partial def dependsOnAnswer (env : Environment) (answers : NameSet) (name : Name)
+    : StateM (Std.HashMap Name Bool) Bool := do
+  if answers.contains name then return true
+  if let some result := (← get)[name]? then return result
+  if !isLocalConstant env name then return false
+  let some (.defnInfo info) := env.find? name | return false
+  modify (·.insert name false)
+  let deps := info.value.getUsedConstants ++ info.type.getUsedConstants
+  let result ← deps.anyM (dependsOnAnswer env answers)
+  modify (·.insert name result)
+  return result
 
-/-- Are the two types the same, up to `use_def_eq`? Both are checked in `env` (the candidate's
-environment), with the sorried definitions of the statement treated as opaque variables. -/
+/-- Transparent definitions to expand in a disproof because they depend on quantified answers. -/
+private def derivedAnswerDefs (env : Environment) (sorried : Array Name) : NameSet := Id.run do
+  let answers := sorried.foldl (fun (acc : NameSet) name =>
+    match env.find? name with
+    | some info => if info.levelParams.isEmpty then acc.insert name else acc
+    | none => acc) {}
+  if answers.isEmpty then return {}
+  let collect : StateM (Std.HashMap Name Bool) NameSet := do
+    let mut derived : NameSet := {}
+    for name in localConstants env do
+      if sorried.contains name then continue
+      if ← dependsOnAnswer env answers name then derived := derived.insert name
+    return derived
+  return (collect.run {}).1
+
+/-- Find an answer still referenced by a type after quantification. -/
+private def remainingAnswerDependency (env : Environment) (type : Expr)
+    (answers : Array Name) : Option Name := Id.run do
+  let mut pending := type.getUsedConstants.toList
+  let mut visited : NameSet := {}
+  while !pending.isEmpty do
+    let name :: rest := pending | break
+    pending := rest
+    if answers.contains name then return some name
+    if visited.contains name || !isLocalConstant env name then continue
+    visited := visited.insert name
+    let some info := env.find? name | continue
+    -- A referenced theorem contributes its type. Its proof does not affect the negation.
+    let dependencies := match info with
+      | .thmInfo thm => thm.type.getUsedConstantsAsSet
+      | _ => info.getUsedConstantsAsSet
+    pending := dependencies.toList ++ pending
+  return none
+
+/-- Check kernel equality in the candidate's environment. When the statement has answer holes,
+also require equality without unfolding those definitions, even through aliases or at other universes. -/
 def typesMatch (env : Environment) (opts : Options) (useDefEq : Bool) (sorried : Array Name)
     (expected got : Expr) : IO Bool := do
   if expected == got then return true
   if !useDefEq then return false
-  runMetaIn env opts do
-    let (lctx, es) ← abstractSorried env sorried #[expected, got]
-    let e := es[0]!
-    let g := es[1]!
-    if e == g then return true
-    if e.hasLooseBVars || g.hasLooseBVars then return false
-    return kernelIsDefEq env lctx e g
+  if expected.hasLooseBVars || got.hasLooseBVars then return false
+  if !kernelIsDefEq env {} expected got then return false
+  if sorried.isEmpty then return true
+  let result ← (runMetaIn env opts do
+    withTransparency .all <|
+      withCanUnfoldPred (fun _ info => pure (!sorried.contains info.name)) <|
+        isDefEq expected got).toBaseIO
+  -- If the restricted comparison cannot establish equality, the signature has not been verified.
+  return result.toOption.getD false
 
-/-- Pretty-print an expression in an environment at the root scope. -/
-def ppIn (env : Environment) (opts : Options) (e : Expr) : IO String := do
+/-- The negation of a theorem statement for `verify_negation`: expand derived definitions
+and quantify the answers used by the theorem or its answer binders in declaration order. -/
+def negatedType (env : Environment) (opts : Options) (sorried : Array Name) (type : Expr)
+    (derived : NameSet := {}) : IO Expr := do
   runMetaIn env opts do
-    return (← ppExpr e).pretty
-
-/-- The negation of a theorem statement for `verify_negation`: sorried definitions that occur
-in the type or its answer binders are universally quantified, in declaration order. -/
-def negatedType (env : Environment) (opts : Options) (sorried : Array Name) (type : Expr) : IO Expr := do
-  runMetaIn env opts do
-    let (lctx, es) ← abstractSorried env sorried #[type]
-    let body := mkNot es[0]!
+    let mut lctx ← getLCtx
+    let mut bindings : Std.HashMap Name Expr := {}
+    let mut fvars := #[]
+    let rewrite (bindings : Std.HashMap Name Expr) (e : Expr) : MetaM Expr := do
+      let e ← if derived.isEmpty then pure e else deltaExpand e derived.contains
+      return e.replace fun
+        | .const n _ => bindings[n]?
+        | _ => none
+    for name in sorried do
+      let some info := env.find? name | continue
+      -- A local variable has a fixed universe; polymorphic answers stay constants.
+      if !info.levelParams.isEmpty then continue
+      let id ← mkFreshFVarId
+      lctx := lctx.mkLocalDecl id name (← rewrite bindings info.type)
+      bindings := bindings.insert name (.fvar id)
+      fvars := fvars.push (.fvar id)
+    let body := mkNot (← rewrite bindings type)
     withLCtx lctx (← getLocalInstances) do
-      let fvars := sorried.filterMap fun n => lctx.findFromUserName? n |>.map (.fvar ·.fvarId)
       mkForallFVars fvars body (usedOnly := true)
+
+/-- Translate matched declarations from the statement environment into the candidate environment. -/
+private partial def translateConstants (names : Std.HashMap Name Name) (expression : Expr) : Expr :=
+  if names.isEmpty then expression
+  else expression.replace fun
+    | .const name levels => names[name]?.map fun target => .const target levels
+    | .proj name field value =>
+      names[name]?.map fun target => .proj target field (translateConstants names value)
+    | _ => none
+
+private def structureProjections (info : StructureInfo) : Array Name :=
+  info.fieldInfo.map (·.projFn) ++ info.parentInfo.map (·.projFn)
+
+/-- Preserve projection names, field order, and visibility. Compare parent projection types even
+when overlapping parents contribute no constructor field. -/
+private def structureProjectionMismatch (env : Environment) (opts : Options) (useDefEq : Bool)
+    (sorried : Array Name) (req cand : Required) (generatedNames : Std.HashMap Name Name) :
+    IO (Option String) := do
+  let some expected := getStructureInfo? req.decl.env req.name | return none
+  let some actual := getStructureInfo? cand.decl.env cand.name
+    | return some "candidate structure metadata is missing"
+  if expected.fieldNames != actual.fieldNames then
+    return some s!"expected fields {expected.fieldNames.toList}, got {actual.fieldNames.toList}"
+  let expectedParents := expected.parentInfo.map fun parent =>
+    userFacingName (generatedNames.getD parent.projFn parent.projFn)
+  let actualParents := actual.parentInfo.map (userFacingName ·.projFn)
+  if expectedParents != actualParents then
+    return some s!"expected parent projections {expectedParents.toList}, got {actualParents.toList}"
+  -- Both field arrays are sorted by field name, and both parent arrays are in source order.
+  for (original, candidate) in (structureProjections expected).zip (structureProjections actual) do
+    if !isPrivateName original && isPrivateName candidate then
+      return some s!"public projection '{original}' is private in the candidate"
+  for (original, candidate) in expected.parentInfo.zip actual.parentInfo do
+    let name := userFacingName original.projFn
+    let (some expected, some actual) := (req.decl.env.find? original.projFn, cand.decl.env.find? candidate.projFn)
+      | return some s!"missing parent projection '{name}'"
+    let levels := expected.levelParams.map Level.param
+    let expectedType := translateConstants generatedNames expected.type
+    if expected.levelParams.length != actual.levelParams.length ||
+        !(← typesMatch env opts useDefEq sorried expectedType (actual.instantiateTypeLevelParams levels)) then
+      return some s!"parent projection '{name}' has a different type"
+  return none
 
 /-- Compare one required declaration against the candidate. Returns tool errors. -/
 def compareDecl (envC : Environment) (opts : Options) (useDefEq : Bool) (sorried : Array Name)
-    (req : Required) (cand? : Option Required) (negate : Bool) : IO (Array String) := do
+    (req : Required) (cand? : Option Required) (negate : Bool) (derived : NameSet := {})
+    (generatedNames : Std.HashMap Name Name := {}) : IO (Array String) := do
   let n := req.decl.userName
-  if negate && req.sorriedDef then return #[]
+  if negate && (req.sorriedDef || (cand?.isNone && derived.contains req.name)) then return #[]
   let some cand := cand? | return #[s!"Missing required declaration '{n}'"]
   if req.decl.syn.kind != cand.decl.syn.kind && !(req.decl.syn.kind == "theorem" && cand.decl.syn.kind == "theorem") then
     return #[s!"Kind mismatch for '{n}': candidate has {kindWord cand.decl} but expected {kindWord req.decl}"]
+  if !isPrivateName req.name && isPrivateName cand.name then
+    return #[s!"Visibility mismatch for '{n}': candidate declaration is private but expected public"]
   -- Instantiate the candidate's universe parameters with the statement's names.
   let what := if req.decl.syn.isTheorem then "Theorem" else "Definition"
   if req.info.levelParams.length != cand.info.levelParams.length then
@@ -104,27 +192,38 @@ def compareDecl (envC : Environment) (opts : Options) (useDefEq : Bool) (sorried
   let levels := req.info.levelParams.map Level.param
   let candType := cand.info.instantiateTypeLevelParams levels
   let expectedType ← if negate && req.decl.syn.isTheorem then
-    negatedType req.decl.env opts sorried req.info.type
+    negatedType req.decl.env opts sorried req.info.type derived
   else pure req.info.type
+  if negate && req.decl.syn.isTheorem && !sorried.isEmpty then
+    if let some answer := remainingAnswerDependency req.decl.env expectedType sorried then
+      let kind := if (req.decl.env.find? answer).any (!·.levelParams.isEmpty) then
+        "universe-polymorphic answer" else "unquantified answer"
+      return #[s!"Cannot verify the negation of '{n}': its type depends on {kind} '{userFacingName answer}'"]
+  let expectedType := translateConstants generatedNames expectedType
+  let sorried := sorried.map fun name => generatedNames.getD name name
   if !(← typesMatch envC opts useDefEq sorried expectedType candType) then
     return #[s!"{what} '{n}' does not match expected signature: expected type {← ppIn envC opts expectedType}, got {← ppIn envC opts candType}"]
   -- Definitions must have the same value, unless the statement left them as sorry.
   match req.info, cand.info with
   | .defnInfo _, .defnInfo _ | .opaqueInfo _, .opaqueInfo _ =>
     if !req.sorriedDef then
-      let expected := req.info.value! (allowOpaque := true)
+      let expected := translateConstants generatedNames (req.info.value! (allowOpaque := true))
       let actual := (cand.info.value! (allowOpaque := true)).instantiateLevelParams cand.info.levelParams levels
       if !(← typesMatch envC opts useDefEq sorried expected actual) then
         return #[s!"Definition '{n}' does not match expected signature: expected value {← ppIn envC opts expected}, got {← ppIn envC opts actual}"]
   | .inductInfo rv, .inductInfo cv =>
-    if rv.ctors != cv.ctors || rv.numParams != cv.numParams || rv.numIndices != cv.numIndices then
+    let ctors := rv.ctors.map fun name => generatedNames.getD name name
+    if ctors != cv.ctors || rv.numParams != cv.numParams || rv.numIndices != cv.numIndices then
       return #[s!"Definition '{n}' does not match expected signature: constructors differ"]
-    for c in rv.ctors do
-      match envC.find? c, req.decl.env.find? c with
+    for (c, actual) in rv.ctors.zip ctors do
+      match envC.find? actual, req.decl.env.find? c with
       | some cc, some rc =>
-        if !(← typesMatch envC opts useDefEq sorried rc.type (cc.instantiateTypeLevelParams levels)) then
-          return #[s!"Definition '{c}' does not match expected signature: expected type {← ppIn envC opts rc.type}, got {← ppIn envC opts cc.type}"]
+        let expectedType := translateConstants generatedNames rc.type
+        if !(← typesMatch envC opts useDefEq sorried expectedType (cc.instantiateTypeLevelParams levels)) then
+          return #[s!"Definition '{c}' does not match expected signature: expected type {← ppIn envC opts expectedType}, got {← ppIn envC opts cc.type}"]
       | _, _ => return #[s!"Missing required declaration '{c}'"]
+    if let some detail ← structureProjectionMismatch envC opts useDefEq sorried req cand generatedNames then
+      return #[s!"Definition '{n}' does not match expected signature: {detail}"]
   | .axiomInfo _, .axiomInfo _ => pure ()
   | .defnInfo _, _ | _, .defnInfo _ =>
     return #[s!"Kind mismatch for '{n}': candidate has {kindWord cand.decl} but expected {kindWord req.decl}"]
@@ -136,19 +235,120 @@ structure VerifyOutcome where
   toolMsgs : Msgs
   failed : Array String
 
+/-- Match a changed hygienic name only when the same invocation identifies one
+declaration on either side. Syntax equality ignores source positions and whitespace. -/
+private def candidateDeclaration (formal candidate : Array Required) (req : Required) : Option Required := do
+  if let some exact := candidate.find? (·.decl.userName == req.decl.userName) then return exact
+  guard (req.decl.generated && req.decl.userName.hasMacroScopes)
+  let sameOrigin (other : Required) :=
+    other.decl.generated && other.decl.userName.hasMacroScopes &&
+    other.decl.userName.eraseMacroScopes == req.decl.userName.eraseMacroScopes &&
+    other.decl.cmd.stx == req.decl.cmd.stx
+  let #[matched] := candidate.filter sameOrigin | none
+  guard ((formal.filter sameOrigin).size == 1 &&
+    !formal.any (·.decl.userName == matched.decl.userName))
+  return matched
+
+private def hasHygienicBody (req : Required) : Bool :=
+  req.decl.generated && req.name.hasMacroScopes &&
+    match req.info with
+    | .thmInfo _ | .defnInfo _ | .opaqueInfo _ => true
+    | _ => false
+
+private def writtenBodyArgument (req : Required) : Option (Nat × Nat) := do
+  guard (hasHygienicBody req)
+  let body ← req.decl.syn.body?
+  guard (body.isOfKind ``Parser.Command.declValSimple)
+  invocationRange req.decl.cmd body[1]
+
+private partial def eraseBodyArguments (cmd : CmdInfo) (ranges : Std.HashSet (Nat × Nat))
+    (stx : Syntax) : Syntax :=
+  if (invocationRange cmd stx).any ranges.contains then .missing
+  else
+    match stx with
+    | .node info kind children => .node info kind (children.map (eraseBodyArguments cmd ranges))
+    | other => other
+
+/-- Normalize arguments that became written bodies of generated declarations. -/
+private def bodyInvocationShapes (decls : Array Required) : Std.HashMap Nat Syntax := Id.run do
+  let mut invocations : Std.HashMap Nat (CmdInfo × Std.HashSet (Nat × Nat)) := {}
+  for req in decls do
+    let some range := writtenBodyArgument req | continue
+    let cmd := req.decl.cmd
+    let (_, ranges) := invocations.getD cmd.index (cmd, {})
+    invocations := invocations.insert cmd.index (cmd, ranges.insert range)
+  let mut shapes := {}
+  for (index, cmd, ranges) in invocations.toList do
+    let shape := eraseBodyArguments cmd ranges cmd.stx
+    if shape != cmd.stx then shapes := shapes.insert index shape
+  return shapes
+
+/-- When a written body edit changes a scope number, compare occurrences of the same
+macro invocation in declaration order. Each matched candidate can satisfy one obligation. -/
+private def pairDeclarations (formal candidate obligations : Array Required) :
+    Array (Required × Option Required) := Id.run do
+  let exact := obligations.map fun req => (req, candidateDeclaration formal candidate req)
+  let missing := Std.HashSet.ofArray (exact.filterMap fun (req, cand?) =>
+    if cand?.isNone && hasHygienicBody req then some req.name else none)
+  if missing.isEmpty then return exact
+  let formalShapes := bodyInvocationShapes formal
+  let candidateShapes := bodyInvocationShapes candidate
+  let aligned : Array (Option Required) := obligations.map fun req => do
+    guard (hasHygienicBody req)
+    let shape ← formalShapes[req.decl.cmd.index]?
+    let stem := req.decl.userName.eraseMacroScopes
+    let sharesOrigin (shapes : Std.HashMap Nat Syntax) (other : Required) :=
+      hasHygienicBody other && other.decl.syn.kind == req.decl.syn.kind &&
+        other.decl.userName.eraseMacroScopes == stem &&
+        shapes[other.decl.cmd.index]? == some shape
+    let original := obligations.filter (sharesOrigin formalShapes)
+    guard (original.any (fun other => missing.contains other.name))
+    let edited := candidate.filter (sharesOrigin candidateShapes)
+    guard (original.size == edited.size)
+    let index ← original.findIdx? (·.name == req.name)
+    edited[index]?
+  -- Scope numbers can be reused by a different occurrence when an earlier body changes.
+  let reserved := Std.HashSet.ofArray (aligned.filterMap (fun matched => matched.map (·.name)))
+  return (exact.zip aligned).map fun ((req, cand?), matched?) =>
+    (req, matched?.or (cand?.filter (fun cand => !reserved.contains cand.name)))
+
+/-- Constructors and projections carry the hygiene of the matched generated type. -/
+private def addGeneratedNames (names : Std.HashMap Name Name) (req cand : Required) :
+    Std.HashMap Name Name := Id.run do
+  if req.decl.userName == cand.decl.userName then return names
+  let names := names.insert req.name cand.name
+  let add (names : Std.HashMap Name Name) (pair : Name × Name) :=
+    if pair.1 != pair.2 && pair.1.eraseMacroScopes == pair.2.eraseMacroScopes then
+      names.insert pair.1 pair.2 else names
+  let (.inductInfo expected, .inductInfo actual) := (req.info, cand.info) | return names
+  let names := (expected.ctors.zip actual.ctors).foldl add names
+  let some expected := getStructureInfo? req.decl.env req.name | return names
+  let some actual := getStructureInfo? cand.decl.env cand.name | return names
+  return ((structureProjections expected).zip (structureProjections actual)).foldl add names
+
 /-- Run the comparison of every statement declaration plus the candidate validation. -/
-def verifyAgainst (pc : Processed) (formal : Array Required) (candidate : Array Required)
+def verifyAgainst (pc : Processed) (declarations : Array (Required × Option Required))
     (candDecls : Array Decl) (opts : Options) (useDefEq : Bool) (sorried : Array Name)
-    (reports : Array DeclReport) (negate : Bool) : IO VerifyOutcome := do
+    (reports : Array DeclReport) (displayName : Required → Option Required → Name)
+    (negate : Bool) (derived : NameSet := {})
+    (cancelTk? : Option IO.CancelToken := none) : IO VerifyOutcome := do
+  checkCancellation cancelTk?
   let envC := pc.state.env
+  let generatedNames := declarations.foldl (init := ({} : Std.HashMap Name Name)) fun names (req, cand?) =>
+    match cand? with
+    | some cand => addGeneratedNames names req cand
+    | none => names
   let mut tool : Msgs := {}
   let mut failed : Array Name := #[]
-  for req in formal do
-    let cand? := candidate.find? fun c => c.decl.userName == req.decl.userName
-    let errs ← compareDecl envC opts useDefEq sorried req cand? negate
+  for (req, cand?) in declarations do
+    checkCancellation cancelTk?
+    let name := displayName req cand?
+    let displayed := { req with decl := { req.decl with userName := name } }
+    let errs ← compareDecl envC opts useDefEq sorried displayed cand? negate derived generatedNames
     for e in errs do
       tool := tool.error e
-    if !errs.isEmpty then failed := failed.push req.decl.userName
+    if !errs.isEmpty then failed := failed.push name
+  checkCancellation cancelTk?
   -- Every declaration of the candidate must be complete.
   for w in validationMessages reports do
     tool := tool.error w
@@ -170,6 +370,34 @@ private def matchingStatementAxioms (formal candidate : Array Required) : Array 
     guard (r.info.type == c.info.instantiateTypeLevelParams (r.info.levelParams.map Level.param))
     return c.name
 
+private def hygieneIndependentSyntax (stx : Syntax) : Syntax :=
+  stx.rewriteBottomUp fun
+    | .ident info raw name _ => .ident info raw name.eraseMacroScopes []
+    | .node info kind children => .node info kind.eraseMacroScopes children
+    | other => other
+
+private abbrev HygienicProofKey := Name × Option Syntax
+
+/-- Map public names to the source positions and syntax of the permitted expanded proofs. -/
+private def permittedHygienicProofs (decls : Array Decl) (names : Array Name) :
+    Array HygienicProofKey := Id.run do
+  let hygienic := decls.filter fun decl =>
+    decl.generated && decl.syn.isTheorem && decl.name?.any (·.hasMacroScopes)
+  let byPosition := hygienic.foldl (init := ({} : Std.HashMap Name (Array Syntax))) fun found decl =>
+    let key := declarationKey decl true
+    found.insert key ((found.getD key #[]).push decl.syn.decl)
+  return hygienic.filterMap fun decl => do
+    guard (names.any (nameEndsWith decl.userName))
+    let position := declarationKey decl true
+    let siblings := byPosition.getD position #[]
+    -- Scope numbers can change between passes. Prefer the source position and,
+    -- for declarations sharing it, the expanded syntax if that is distinct.
+    if siblings.size == 1 then return (position, none)
+    let shape := hygieneIndependentSyntax decl.syn.decl
+    if (siblings.filter (fun stx => hygieneIndependentSyntax stx == shape)).size == 1 then
+      return (position, some shape)
+    return (declarationKey decl, none)
+
 def verifyProof (base : BaseEnv) (args : Json) (cancelTk? : Option IO.CancelToken) : EngineM Json := do
   let t0 ← tryIO nowMs
   let formalText ← Args.str args "formal_statement"
@@ -186,51 +414,86 @@ def verifyProof (base : BaseEnv) (args : Json) (cancelTk? : Option IO.CancelToke
   let pf ← runProcess base cfg formalText common.timeoutSeconds
   let tf1 ← tryIO nowMs
   if pf.hasErrors then
-    let msgs ← tryIO (bucketMessages pf.allMessages)
+    let msgs ← tryLeanIO common.timeoutSeconds (bucketMessages pf.allMessages cancelTk?)
     userError s!"formal_statement does not compile: {msgs.errors.getD 0 ""}"
-  let formalDecls ← tryIO (collectDecls pf)
+  let formalDecls ← tryIO (collectElaboratedDecls pf)
   let formal ← tryIO (requiredDecls pf formalDecls)
-  -- The candidate; the proofs of permitted sorries are not elaborated.
+  -- Skip permitted candidate proofs at declaration elaboration, including in macro expansions.
   let permittedNames := permitted.map String.toName
-  let cfgC ←
-    if permitted.isEmpty then pure cfg
-    else do
-      let decls ← tryIO (scanDecls base cfg content)
-      let skip : Std.HashSet Nat := decls.foldl (fun s (d, n) =>
-        if d.isTheorem && permittedNames.any (fun p => p == n || nameEndsWith n p) then s.insert d.cmdIndex else s) {}
-      pure { cfg with skipProofs := .some fun i => skip.contains i }
   let tc0 ← tryIO nowMs
+  let permittedKeys ← if permittedNames.isEmpty then pure (#[] : Array HygienicProofKey) else do
+    let parsed ← runProcess base { cfg with elaborate := false } content common.timeoutSeconds
+    if let some (_, discovered) ← discoverExpandedDeclarations base cfg parsed content common.timeoutSeconds then
+      pure (permittedHygienicProofs discovered permittedNames)
+    else pure #[]
+  let cfgC :=
+    if permitted.isEmpty then cfg
+    else { cfg with skipExpandedProofs := .some fun ns decl =>
+      let name := qualifyDeclName ns decl[1][1][0].getId
+      if name.hasMacroScopes then
+        let position := expandedProofKey ns decl true
+        let exact := expandedProofKey ns decl
+        permittedKeys.any fun (key, shape?) =>
+          match shape? with
+          | some shape => position == key && hygieneIndependentSyntax decl == shape
+          | none => position == key || exact == key
+      else permittedNames.any (nameEndsWith name) }
   let pc ← runProcess base cfgC content common.timeoutSeconds
   let tc1 ← tryIO nowMs
-  let candDecls ← tryIO (collectDecls pc)
+  let candDecls ← tryIO (collectElaboratedDecls pc)
+  let reported := stableGeneratedNames candDecls
+  if !permittedNames.isEmpty && !pc.hasErrors then
+    let confirmed := permittedHygienicProofs reported permittedNames
+    if confirmed != permittedKeys then
+      userError "Permitted declarations changed during elaboration"
   let candidate ← tryIO (requiredDecls pc candDecls)
   let sorried := formal.filter (·.sorriedDef) |>.map (·.name)
   let td0 ← tryIO nowMs
   let assumptions := if allowStatementAxioms then matchingStatementAxioms formal candidate else #[]
   let patterns := if allowBvDecide then #["Lean.ofReduceBool", "*.bv_decide*", "*bvDecide*", "Std.Tactic.BVDecide.*"] else #[]
-  let reports ← tryIO (reportDecls pc candDecls patterns permittedNames assumptions)
+  let reports ← tryLeanIO common.timeoutSeconds <|
+    reportDecls pc reported patterns permittedNames assumptions cancelTk?
   -- A statement axiom may be omitted. If the candidate reuses its name for a
   -- definition or theorem, compare the declarations so it cannot specialize the assumption.
   let obligations := formal.filter fun r =>
     r.decl.syn.kind != "axiom" || candidate.any fun c =>
       c.decl.userName == r.decl.userName && c.decl.syn.kind != "axiom"
-  let outcome ← tryIO <| verifyAgainst pc obligations candidate candDecls pc.opts useDefEq sorried reports false
+  let paired := pairDeclarations formal candidate obligations
+  let formalAliases := generatedAliases (stableGeneratedNames formalDecls)
+  let candidateAliases := generatedAliases reported
+  let displayName (req : Required) (cand? : Option Required) :=
+    let name := formalAliases.getD req.name req.decl.userName
+    match cand? with
+    | some cand => candidateAliases.getD cand.name name
+    | none => name
+  let outcome ← tryLeanIO common.timeoutSeconds <|
+    verifyAgainst pc paired reported pc.opts useDefEq sorried reports displayName false (cancelTk? := cancelTk?)
+  let formalTheorems := formal.filter (·.decl.syn.isTheorem) |>.map (toString ·.decl.userName)
   let negation? ←
     if verifyNegation then
-      let neg ← tryIO <| verifyAgainst pc obligations candidate candDecls pc.opts useDefEq sorried reports true
-      pure (some neg)
+      if formalTheorems.isEmpty then
+        let tool := ({} : Msgs).error "Cannot verify a negation without a named theorem in formal_statement"
+        pure (some { okay := false, toolMsgs := tool, failed := #[] })
+      else
+        let derived := derivedAnswerDefs pf.state.env sorried
+        let neg ← tryLeanIO common.timeoutSeconds <|
+          verifyAgainst pc paired reported pc.opts useDefEq sorried reports displayName true derived cancelTk?
+        pure (some neg)
     else pure none
   let td1 ← tryIO nowMs
-  let t1 ← tryIO nowMs
-  let fields ← tryIO <| baseResponse pc outcome.toolMsgs #[
-    ("total_ms", t1 - t0), ("formal_statement_ms", tf1 - tf0), ("declarations_ms", td1 - td0), ("candidate_ms", tc1 - tc0)]
+  let fields ← tryLeanIO common.timeoutSeconds <|
+    baseResponse pc outcome.toolMsgs t0 #[
+      ("formal_statement_ms", tf1 - tf0), ("declarations_ms", td1 - td0),
+      ("candidate_ms", tc1 - tc0)] cancelTk?
   -- Private field for the gateway's optional Comparator step: what the statement declares.
-  let formalTheorems := formal.filter (·.decl.syn.isTheorem) |>.map (toString ·.decl.userName)
   let formalDefs := formal.filter (·.sorriedDef) |>.map (toString ·.decl.userName)
+  let macroScoped := formal.any fun r => (r.decl.syn.isTheorem || r.sorriedDef) && r.decl.userName.hasMacroScopes
+  let manifest := [("theorems", toJson formalTheorems), ("definitions", toJson formalDefs)]
+  let manifest := if macroScoped then manifest ++ [("macro_scoped", toJson true)] else manifest
   let mut obj := fields.toList ++ [
     ("okay", Json.bool outcome.okay),
     ("failed_declarations", toJson outcome.failed),
-    ("_formal_declarations", Json.mkObj [("theorems", toJson formalTheorems), ("definitions", toJson formalDefs)])]
+    ("_formal_declarations", Json.mkObj manifest)]
   if let some neg := negation? then
     obj := obj ++ [("negation", Json.mkObj [
       ("okay", Json.bool neg.okay), ("tool_messages", toJson neg.toolMsgs),

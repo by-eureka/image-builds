@@ -54,6 +54,14 @@ abbrev EngineM := ExceptT Fatal IO
 def userError (msg : String) : EngineM α := throw (.user msg)
 def internalError (msg : String) : EngineM α := throw (.internal msg)
 
+/-- The IO error marker used when a Lean request's cancel token fires. -/
+def timeoutMarker := "__eureka_timeout__"
+
+def checkCancellation (cancelTk? : Option IO.CancelToken) : IO Unit := do
+  if let some token := cancelTk? then
+    if ← token.isSet then
+      throw (IO.userError timeoutMarker)
+
 /-- Run an `IO` action, turning `IO` errors into internal errors. -/
 def tryIO (x : IO α) : EngineM α := do
   match ← (x.toBaseIO : BaseIO (Except IO.Error α)) with
@@ -112,11 +120,14 @@ def nat (args : Json) (k : String) (d : Nat) : EngineM Nat := do
     | _ => invalid k "Nat"
   | some _ => invalid k "Nat"
 
-def float (args : Json) (k : String) (d : Float) : EngineM Float := do
+def readFloat (args : Json) (k : String) (d : Float) : Except Fatal Float :=
   match field? args k with
-  | none => return d
-  | some (.num n) => return n.toFloat
-  | some _ => invalid k "Float"
+  | none => .ok d
+  | some (.num n) => .ok n.toFloat
+  | some _ => .error (.user s!"invalid args: {k}: Float expected")
+
+def float (args : Json) (k : String) (d : Float) : EngineM Float :=
+  liftExcept (readFloat args k d)
 
 def strList? (args : Json) (k : String) : EngineM (Option (Array String)) := do
   match field? args k with
@@ -218,15 +229,17 @@ def formatMessage (m : Message) : IO String := do
   let s := formatPosMessage "-" m.pos m.endPos (severityKind m.severity) str
   return if s.endsWith "\n" then s else s ++ "\n"
 
-/-- Sort messages into the three buckets. -/
-def bucketMessages (msgs : Array Message) : IO Msgs := do
+/-- Format messages in order, checking cancellation between lazy diagnostics. -/
+def bucketMessages (msgs : Array Message) (cancelTk? : Option IO.CancelToken := none) : IO Msgs := do
   let mut out : Msgs := {}
   for m in msgs do
+    checkCancellation cancelTk?
     let s ← formatMessage m
     out := match m.severity with
       | .error => out.error s
       | .warning => out.warning s
       | .information => out.info s
+  checkCancellation cancelTk?
   return out
 
 /-- Current wall-clock milliseconds. -/
@@ -235,6 +248,11 @@ def nowMs : IO Nat := IO.monoMsNow
 /-- Strip a `_private.<module>.0.` prefix. -/
 def userFacingName (n : Name) : Name :=
   (privateToUserName? n).getD n
+
+/-- Qualify a written declaration name in its command scope. -/
+def qualifyDeclName (ns written : Name) : Name :=
+  if `_root_ |>.isPrefixOf written then written.replacePrefix `_root_ .anonymous
+  else ns ++ written
 
 /-- Does `n` end with the components of `suffix`? (`Foo.bar` ends with `bar`.) -/
 partial def nameEndsWith (n suffix : Name) : Bool :=
@@ -266,6 +284,16 @@ def sourceLineEndings (original output : String) : String := Id.run do
       lines := lines.push (if crlf && lines.size + 1 < edited.size then line ++ "\r" else line)
   return String.intercalate "\n" lines.toList
 
+/-- Group a tactic script without changing its layout, comments, or literals. -/
+def parenthesizeTacticScript (script : String) : String :=
+  s!"(\n{script}\n)"
+
+/-- Render a terminal candidate in a position that expects one tactic. -/
+def terminalScript (tac : String) : String :=
+  if tac.contains '\n' || tac.contains ';' || (tac.splitOn "--").length > 1 then
+    parenthesizeTacticScript tac
+  else tac
+
 /-- Indentation (number of leading spaces) of the line containing byte position `p`. -/
 def lineIndent (src : String) (p : RawPos) : Nat := Id.run do
   let fm := FileMap.ofString src
@@ -294,13 +322,30 @@ structure Edit where
   text : String
 deriving Repr, Inhabited
 
+/-- Edits in source order, keeping the earliest edit when ranges overlap. -/
+def orderedEdits (edits : Array Edit) : Array Edit := Id.run do
+  let mut kept := #[]
+  let mut stop := 0
+  for edit in edits.qsort (fun a b => a.start < b.start || (a.start == b.start && a.stop < b.stop)) do
+    if edit.start < stop then continue
+    kept := kept.push edit
+    stop := edit.stop
+  return kept
+
+/-- Map a surviving source position through edits in the order returned by `orderedEdits`. -/
+def editedPosition? (edits : Array Edit) (pos : Nat) : Option Nat := Id.run do
+  let mut shifted := pos
+  for edit in edits do
+    if pos < edit.start then break
+    if pos < edit.stop then return none
+    shifted := shifted + edit.text.utf8ByteSize - (edit.stop - edit.start)
+  return some shifted
+
 /-- Apply non-overlapping edits (any order) to `src`. Overlapping edits keep the earliest. -/
 def applyEdits (src : String) (edits : Array Edit) : String := Id.run do
-  let sorted := edits.qsort (fun a b => a.start < b.start || (a.start == b.start && a.stop < b.stop))
   let mut out := ""
   let mut cur := 0
-  for e in sorted do
-    if e.start < cur then continue
+  for e in orderedEdits edits do
     out := out ++ byteSlice src cur e.start ++ e.text
     cur := e.stop
   out := out ++ byteSlice src cur src.utf8ByteSize

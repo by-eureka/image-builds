@@ -9,8 +9,10 @@ import EurekaEngine.Compat
 import EurekaEngine.Util
 import EurekaEngine.Frontend
 import EurekaEngine.Decls
+import EurekaEngine.ElaboratedDecls
 import EurekaEngine.Check
 import EurekaEngine.Transform
+import EurekaEngine.Verify
 
 open Lean Elab Meta
 
@@ -41,6 +43,21 @@ def countProofHoles (exprs : Array Expr) : Nat := runST fun σ => do
       return true
   return (← holes.get).size
 
+/-- Source sites that elaborated a hole even if the surrounding declaration failed. -/
+private def elaboratedHoleSites (d : Decl) : Nat := Id.run do
+  let mut sites : Std.HashSet Nat := {}
+  for (_, info) in allInfos d.cmd do
+    let some pos := info.stx.getPos? | continue
+    if !d.syn.containsPos pos then continue
+    let hasHole := match info with
+      | .ofTermInfo ti => ti.stx.isOfKind ``Parser.Term.sorry && ti.expr.hasNonSyntheticSorry
+      | .ofTacticInfo ti => ti.stx.isOfKind ``Parser.Tactic.tacticSorry &&
+          ti.goalsBefore.any fun goal =>
+            (ti.mctxAfter.eAssignment.find? goal).any Expr.hasNonSyntheticSorry
+      | _ => false
+    if hasHole then sites := sites.insert pos.idx
+  return sites.size
+
 def declHealth (p : Processed) (d : Decl) : DeclHealth := Id.run do
   let fm := p.inputCtx.fileMap
   let mut errors := 0
@@ -53,28 +70,24 @@ def declHealth (p : Processed) (d : Decl) : DeclHealth := Id.run do
       errors := errors + 1
       -- Relative to the declaration, so inserted text before it does not shift the comparison.
       if pos - d.syn.startPos.idx < first then first := pos - d.syn.startPos.idx
-    if m.severity == .warning && m.data.hasTag (· == `hasSorry) then sorries := sorries + 1
+    if !d.generated && m.severity == .warning && m.data.hasTag (· == `hasSorry) then sorries := sorries + 1
   if let some name := d.name? then
     let mut exprs := #[]
     let constants := if d.cmd.newConsts.contains name then d.cmd.newConsts else d.cmd.newConsts.push name
     for c in constants do
       if !name.isPrefixOf c then continue
+      -- Older compilers add unlabeled placeholders to their intermediate definitions.
+      let compilerStage := match c with
+        | .str _ "_cstage1" | .str _ "_cstage2" => true
+        | _ => false
+      if c != name && compilerStage then continue
       if let some info := d.env.find? c then
         exprs := exprs.push info.type
         if let some value := constValue? info then exprs := exprs.push value
     sorries := max sorries (countProofHoles exprs)
+  if errors > 0 && !d.generated then
+    sorries := max sorries (elaboratedHoleSites d)
   return { errors, firstError := first, sorries }
-
-/-- The declaration called `name` in a (re-)processed file. -/
-def findDecl (decls : Array Decl) (name : Name) : Option Decl :=
-  decls.find? (·.userName == name)
-
-/-- Re-elaborate `content` and measure the declaration `name`. -/
-def measure (base : BaseEnv) (cfg : ProcessConfig) (content : String) (name : Name) :
-    IO (Processed × Array Decl × Option DeclHealth) := do
-  let p ← process base cfg content
-  let decls ← collectDecls p
-  return (p, decls, (findDecl decls name).map (declHealth p))
 
 /-- Is the declaration healthy: no errors and no sorries? -/
 def DeclHealth.clean (h : DeclHealth) : Bool := h.errors == 0 && h.sorries == 0
@@ -128,10 +141,45 @@ def seqIsMultiline (src : String) (byPos : RawPos) (seq : Syntax) : Bool :=
   | some t => (fm.toPosition (t.getPos?.getD byPos)).line > (fm.toPosition byPos).line
   | none => false
 
-/-- Edit appending tactic `tac` at the end of the block whose `by`/`·` node is `node`. -/
+/-- End of the comments that start on the tactic's last line. The parser's trailing span
+bounds the scan so that a following token, including a declaration docstring, stays outside it. -/
+private def trailingTacticCommentEnd (src : String) (stx : Syntax) (tail : RawPos) : Nat := Id.run do
+  let limit := (stx.getTrailingTailPos?.getD tail).idx
+  let isByte (i : Nat) (c : Char) := byteAt? src i == some c.toNat.toUInt8
+  let mut pos := tail.idx
+  let mut kept := pos
+  while pos < limit do
+    while pos < limit && (isByte pos ' ' || isByte pos '\t') do
+      pos := pos + 1
+    if pos + 1 ≥ limit then break
+    if isByte pos '-' && isByte (pos + 1) '-' then
+      while pos < limit && !isByte pos '\n' && !isByte pos '\r' do
+        pos := pos + 1
+      return pos
+    if !(isByte pos '/' && isByte (pos + 1) '-') then break
+    pos := pos + 2
+    let mut depth := 1
+    while pos + 1 < limit && depth > 0 do
+      if isByte pos '/' && isByte (pos + 1) '-' then
+        depth := depth + 1
+        pos := pos + 2
+      else if isByte pos '-' && isByte (pos + 1) '/' then
+        depth := depth - 1
+        pos := pos + 2
+      else pos := pos + 1
+    if depth > 0 then break
+    kept := pos
+  return kept
+
+private def blockTacticSeq? (node : Syntax) : Option Syntax :=
+  -- An induction alternative wraps its arrow and tactic sequence in an optional RHS.
+  let args := if node.isOfKind ``Parser.Tactic.inductionAlt then node[1].getArgs else node.getArgs
+  args.find? isTacticSeq
+
+/-- Append a tactic inside the given proof block, preserving its delimiters and comments. -/
 def appendTacticEdit (src : String) (node : Syntax) (tac : String) : Option Edit := do
-  let seq ← node.getArgs.find? isTacticSeq
-  let kw := node[0]
+  let seq ← blockTacticSeq? node
+  let kw := if node.isOfKind ``Parser.Tactic.inductionAlt then node[1][0] else node[0]
   let kwPos ← kw.getPos?
   let tactics := seqTactics seq
   if tactics.isEmpty then
@@ -139,9 +187,15 @@ def appendTacticEdit (src : String) (node : Syntax) (tac : String) : Option Edit
     return { start := kwEnd.idx, stop := kwEnd.idx, text := s!" {tac}" }
   let last := tactics.back!
   let lastEnd ← last.getTailPos?
-  if seqIsMultiline src kwPos seq then
-    let indent := lineIndent src (last.getPos?.getD lastEnd)
-    return { start := lastEnd.idx, stop := lastEnd.idx, text := "\n" ++ String.mk (List.replicate indent ' ') ++ tac }
+  let nestedTail := !(findNodes last (fun child =>
+    child.isOfKind ``Parser.Tactic.tacticSeq1Indented && child.getTailPos? == some lastEnd)).isEmpty
+  let afterComment := trailingTacticCommentEnd src last lastEnd
+  -- A semicolon after an undelimited nested sequence belongs to that sequence.
+  -- A new line keeps trailing comments with the original tactic.
+  if nestedTail || afterComment > lastEnd.idx || seqIsMultiline src kwPos seq then
+    let firstPos := tactics[0]!.getPos?.getD kwPos
+    let indent := ((FileMap.ofString src).toPosition firstPos).column
+    return { start := afterComment, stop := afterComment, text := "\n" ++ String.mk (List.replicate indent ' ') ++ tac }
   else
     return { start := lastEnd.idx, stop := lastEnd.idx, text := s!"; {tac}" }
 
@@ -150,23 +204,38 @@ def truncateSeqEdit (src : String) (seq : Syntax) (t : Syntax) : Option Edit := 
   let tactics := seqTactics seq
   let i ← tactics.findIdx? (fun x => x.getPos? == t.getPos?)
   let b ← t.getPos?
-  let e ← tactics.back!.getTailPos?
+  let last := tactics.back!
+  let lastEnd ← last.getTailPos?
+  let stop := trailingTacticCommentEnd src last lastEnd
   if i == 0 then
     -- Removing every tactic: leave `skip` so the block still parses.
-    return { start := b.idx, stop := e.idx, text := "skip" }
-  let prevEnd ← tactics[i - 1]!.getTailPos?
-  let _ := src
-  return { start := prevEnd.idx, stop := e.idx, text := "" }
+    return { start := b.idx, stop, text := "skip" }
+  let prev := tactics[i - 1]!
+  let prevEnd ← prev.getTailPos?
+  return { start := trailingTacticCommentEnd src prev prevEnd, stop, text := "" }
 
 /-! ## repair_proofs -/
 
 def repairs : Array String := #["remove_unknown_options", "enable_autoImplicit", "relax_defeq_transparency",
   "insert_sorries", "remove_extraneous_tactics", "apply_terminal_tactics", "replace_unsafe_tactics"]
 
+/-- Generated siblings can share a byte position. Their public names distinguish them. -/
+structure RepairLocation where
+  start : Nat
+  generatedName : Option Name := none
+deriving BEq
+
+private def repairLocation (d : Decl) : RepairLocation :=
+  if d.generated then ⟨d.cmd.startPos.idx, some d.userName⟩
+  else ⟨d.syn.startPos.idx, none⟩
+
 structure RepairState where
   content : String
   p : Processed
   decls : Array Decl
+  /-- The current location of each originally selected declaration, in source order. -/
+  selectedLocations : Array (Option RepairLocation) := #[]
+  includeGenerated : Bool := false
   stats : Array (String × Nat) := repairs.map (·, 0)
   tool : Msgs := {}
 
@@ -175,48 +244,116 @@ def RepairState.bump (s : RepairState) (k : String) : RepairState :=
   | some i => { s with stats := s.stats.modify i fun (k, n) => (k, n + 1) }
   | none => { s with stats := s.stats.push (k, 1) }
 
-/-- The selected declarations of the current state (by name, since positions move). -/
-def selectedNow (s : RepairState) (names : Array Name) : Array Decl :=
-  s.decls.filter fun d => names.contains d.userName
+def RepairState.select (s : RepairState) (chosen : Array Decl) : RepairState :=
+  { s with selectedLocations := chosen.map (some ∘ repairLocation) }
+
+private def findDeclAt (decls : Array Decl) (location : RepairLocation) : Option Decl :=
+  decls.find? (fun d => repairLocation d == location)
+
+private def RepairState.selectedAt (s : RepairState) (slot : Nat) : Option Decl := do
+  let some location ← s.selectedLocations[slot]? | none
+  findDeclAt s.decls location
+
+private def RepairState.selectedWritten (s : RepairState) : Array Decl :=
+  s.selectedLocations.filterMap fun slot => do
+    let location ← slot
+    guard location.generatedName.isNone
+    findDeclAt s.decls location
+
+private def RepairState.isSelected (s : RepairState) (d : Decl) : Bool :=
+  s.selectedLocations.contains (some (repairLocation d))
+
+private def repairedLocation? (edits : Array Edit) (location : RepairLocation) : Option RepairLocation := do
+  let start ← editedPosition? edits location.start
+  return { location with start }
 
 /-- Apply `edits` to the state's content and re-elaborate. -/
 def RepairState.apply (s : RepairState) (base : BaseEnv) (cfg : ProcessConfig) (edits : Array Edit) : IO RepairState := do
   if edits.isEmpty then return s
   let content := applyEdits s.content edits
   let p ← process base cfg content
-  let decls ← collectDecls p
-  return { s with content, p, decls }
+  let decls ← if s.includeGenerated then stableGeneratedNames <$> collectElaboratedDecls p else collectDecls p
+  let applied := orderedEdits edits
+  let selectedLocations := s.selectedLocations.map (·.bind (repairedLocation? applied))
+  return { s with content, p, decls, selectedLocations }
+
+private def editedDecl? (s : RepairState) (d : Decl) (edits : Array Edit) : Option Decl := do
+  let location ← repairedLocation? (orderedEdits edits) (repairLocation d)
+  findDeclAt s.decls location
 
 /-- Try an edit on a declaration; keep it when `better` says the new health improves on the old. -/
 def tryEdit (s : RepairState) (base : BaseEnv) (cfg : ProcessConfig) (d : Decl) (edit : Edit)
     (better : DeclHealth → DeclHealth → Bool) : IO (Option RepairState) := do
   let before := declHealth s.p d
-  let content := applyEdits s.content #[edit]
-  let (p, decls, after?) ← measure base cfg content d.userName
-  match after? with
-  | some after => if better before after then return some { s with content, p, decls } else return none
+  let trial ← s.apply base cfg #[edit]
+  match editedDecl? trial d #[edit] with
+  | some after => return if better before (declHealth trial.p after) then some trial else none
   | none => return none
+
+private def optionAffectsSelection (s : RepairState) (cmd : CmdInfo) (node : Syntax)
+    (pos : RawPos) : Bool := Id.run do
+  let some range := node.getRange? | return true
+  -- A proof-local option is inside its declaration. A command wrapper contains it.
+  let affected := s.decls.filter fun d =>
+    d.cmd.index == cmd.index &&
+      (d.syn.containsPos pos || (range.start ≤ d.syn.startPos && d.syn.endPos ≤ range.stop))
+  return affected.isEmpty || (affected.any s.isSelected && affected.all fun d => !d.generated || s.isSelected d)
 
 /-- The `set_option` construct around a position: a `set_option … in` wrapper (command, term or
 tactic level), or a bare `set_option` command. -/
 def setOptionNodeAt? (cmd : CmdInfo) (pos : RawPos) : Option Syntax :=
   let wrapper := innermostAt cmd.stx pos fun n =>
-    (n.isOfKind ``Parser.Command.in && n[0].getKind.toString.endsWith "set_option") ||
-    n.isOfKind ``Parser.Term.set_option || n.isOfKind ``Parser.Tactic.set_option
+    let isWrapper := (n.isOfKind ``Parser.Command.in && n[0].getKind.toString.endsWith "set_option") ||
+      n.isOfKind ``Parser.Term.set_option || n.isOfKind ``Parser.Tactic.set_option
+    -- A diagnostic in the wrapped term or tactic belongs to that code.
+    isWrapper && (n.getArgs.back?.bind (·.getPos?)).any (fun first => pos.idx < first.idx)
   match wrapper with
   | some w => some w
   | none => innermostAt cmd.stx pos (·.isOfKind ``Parser.Command.set_option)
 
+/-- Change the value in the innermost matching command wrapper, which takes precedence. -/
+private def commandOptionEdit (cmd : CmdInfo) (name : Name) (value : String) : Edit := Id.run do
+  let mut inner := cmd.stx
+  let mut current := none
+  while inner.isOfKind ``Parser.Command.in do
+    let wrapper := inner[0]
+    if wrapper.isOfKind ``Parser.Command.set_option && wrapper[1].getId == name then
+      current := wrapper.getArgs.back?.bind (·.getRange?)
+    inner := inner[2]
+  if let some range := current then
+    return { start := range.start.idx, stop := range.stop.idx, text := value }
+  let start := cmd.startPos.idx
+  return { start, stop := start, text := s!"set_option {name} {value} in\n" }
+
 /-- Tactic blocks that ended with goals open, and the number of goals at that block. -/
 def openGoalBlocks (p : Processed) (d : Decl) : IO (Array (Syntax × Nat)) := do
+  let messages ← d.cmd.messages.filterM fun m => do
+    return m.severity == .error && (← m.data.toString).startsWith "unsolved goals"
+  if messages.isEmpty then return #[]
+  let infos := tacticInfos d.cmd
+  let mut seen : Std.HashSet Nat := {}
   let mut blocks := #[]
-  for m in d.cmd.messages do
-    if m.severity != .error || !(← m.data.toString).startsWith "unsolved goals" then continue
+  for m in messages do
     let pos := p.inputCtx.fileMap.ofPosition m.pos
     if !d.syn.containsPos pos then continue
     let some node := innermostAt d.syn.core pos (fun n =>
-      n.isOfKind ``Parser.Term.byTactic || n.getKind.toString.endsWith "cdot") | continue
-    let goals := (tacticAt? d.cmd pos).map (·.2.goalsAfter.length) |>.getD 1
+      n.isOfKind ``Parser.Term.byTactic || n.getKind.toString.endsWith "cdot" ||
+      n.isOfKind ``Parser.Tactic.case || n.isOfKind ``Parser.Tactic.«tacticNext_=>_» ||
+      ((n.isOfKind ``Parser.Tactic.inductionAlt || n.isOfKind ``Parser.Term.matchAlt) &&
+        (blockTacticSeq? n).isSome)) | continue
+    let start := (node.getPos?.getD pos).idx
+    if seen.contains start then continue
+    seen := seen.insert start
+    let last := (blockTacticSeq? node).bind fun seq => (seqTactics seq).back?
+    -- A bracketed sequence reports its error at the closing brace. A bullet's
+    -- own info describes the outer goal list, so read the last tactic inside it.
+    let remaining : Nat := last.map (fun tactic =>
+      infos.foldl (fun count (_, info) =>
+        if info.stx.getKind == tactic.getKind && info.stx.getRange? == tactic.getRange? then
+          Nat.max count info.goalsAfter.length
+        else count) 0) |>.getD 0
+    let goals := if remaining > 0 then remaining else
+      (tacticAt? d.cmd pos).map (·.2.goalsAfter.length) |>.getD 1
     blocks := blocks.push (node, goals)
   return blocks
 
@@ -228,85 +365,203 @@ private def nextRepairSite? (stx : Syntax) (next : Nat) (matchesKind : Syntax �
     guard (next ≤ b.idx && b.idx < e.idx)
     return (node, b, e)
 
+private partial def delimitsTermHole (stx hole : Syntax) : Bool :=
+  ((stx.isOfKind ``Parser.Command.declValSimple || stx.isOfKind ``Parser.Term.paren ||
+    stx.isOfKind ``Parser.Term.typeAscription) && stx[1] == hole) ||
+  (stx.isOfKind ``Parser.Term.anonymousCtor && stx[1].getArgs.contains hole) ||
+  stx.getArgs.any (delimitsTermHole · hole)
+
+private def preservesRepair (s improved : RepairState) (d : Decl) (edits : Array Edit)
+    (allowTargetSorries := false) : IO Bool := do
+  unless ← preservesErrors s.p improved.p #[edits] do return false
+  if !d.generated then return true
+  let some changed := editedDecl? improved d edits | return false
+  let commands := Std.HashSet.ofArray #[d.cmd.index]
+  let updated := Std.HashSet.ofArray #[changed.cmd.index]
+  if (← generatedDeclarationChange s.p improved.p s.decls commands false updated).isSome then return false
+  for peer in s.decls do
+    if peer.cmd.index != d.cmd.index || (allowTargetSorries && peer.name? == d.name?) then continue
+    let some after := editedDecl? improved peer edits | return false
+    if (declHealth improved.p after).sorries > (declHealth s.p peer).sorries then return false
+  return true
+
 private def firstTerminalEdit (s : RepairState) (base : BaseEnv) (cfg : ProcessConfig) (d : Decl)
-    (tactics : Array String) (makeEdit : String → Option Edit) (better : DeclHealth → DeclHealth → Bool) : IO (Option (RepairState × Edit)) := do
-  for tac in tactics do
-    let some edit := makeEdit tac | continue
-    if let some improved ← tryEdit s base cfg d edit better then
-      return some (improved.bump "apply_terminal_tactics", edit)
-  return none
+    (tactics : Array String) (makeEdit : String → Option Edit)
+    (better : DeclHealth → DeclHealth → Bool) : IO (Option (RepairState × Edit)) := do
+  let attempt (tac : String) : IO (Option (RepairState × Edit)) := do
+    let some edit := makeEdit tac | return none
+    let some improved ← tryEdit s base cfg d edit better | return none
+    unless ← preservesRepair s improved d #[edit] do return none
+    return some (improved.bump "apply_terminal_tactics", edit)
+  if let some result ← tactics.findSomeM? attempt then return some result
+  if tactics.size < 2 then return none
+  -- A site can run once per goal. Backtrack if a script succeeds without closing its goal.
+  let combine (scripts : Array String) :=
+    "first" ++ String.join
+      (scripts.toList.map fun tac => s!"\n| {parenthesizeTacticScript tac} <;> done")
+  if let some result ← attempt (combine tactics) then return some result
+  -- An unavailable tactic can prevent the whole fallback from parsing. Parse
+  -- each edit in the original command so nested syntax scopes stay active.
+  let parserContext : Parser.ParserModuleContext := {
+    env := d.cmd.envBefore, options := s.p.opts, currNamespace := d.cmd.currNamespace,
+    openDecls := d.cmd.openDecls }
+  let parsed := tactics.filter fun tac => Id.run do
+    let some edit := makeEdit tac | return false
+    let input := Parser.mkInputContext (applyEdits s.content #[edit]) s.p.inputCtx.fileName
+    let (_, _, messages) := Parser.parseCommand input parserContext { pos := d.cmd.startPos } {}
+    return !messages.hasErrors
+  if parsed.size < 2 || parsed.size == tactics.size then return none
+  attempt (combine parsed)
+
+private def generatedRepairSite (s : RepairState) (d : Decl) (site : Syntax) : Bool := Id.run do
+  let some (start, stop) := invocationRange d.cmd site | return false
+  let range : Edit := ⟨start, stop, ""⟩
+  return !s.decls.any fun peer =>
+    peer.cmd.index == d.cmd.index && usesWrittenRange range peer.syn.decl &&
+      (!s.isSelected peer || peer.syn.sig?.any (usesWrittenRange range))
 
 private def terminalRepairs (base : BaseEnv) (cfg : ProcessConfig) (s0 : RepairState)
-    (name : Name) (tactics : Array String) : IO RepairState := do
-  let unclosed (s : RepairState) (pos : RawPos) : RepairState :=
+    (slot : Nat) (tactics : Array String) : IO RepairState := do
+  let unclosed (s : RepairState) (d : Decl) (pos : RawPos) : RepairState :=
     let line := (s.p.inputCtx.fileMap.toPosition pos).line
-    { s with tool := s.tool.error s!"apply_terminal_tactics: no terminal tactic closed the goal at line {line} in '{name}'" }
+    { s with tool := s.tool.error s!"apply_terminal_tactics: no terminal tactic closed the goal at line {line} in '{d.userName}'" }
   let mut s := s0
   let mut next := 0
   repeat
-    let some d := findDecl s.decls name | break
+    let some d := s.selectedAt slot | break
     let some (site, b, e) := nextRepairSite? d.syn.core next (fun n =>
       n.isOfKind ``Parser.Tactic.tacticSorry || n.isOfKind ``Parser.Term.sorry) | break
-    let makeEdit (tac : String) : Option Edit := some {
-      start := b.idx, stop := e.idx, text := if site.isOfKind ``Parser.Term.sorry then s!"by {tac}" else tac }
-    match ← firstTerminalEdit s base cfg d tactics makeEdit (fun old new => new.errors ≤ old.errors && new.sorries < old.sorries) with
+    if d.generated && !generatedRepairSite s d site then
+      s := { s with tool := s.tool.warning s!"A proof hole in '{d.userName}' was kept because its macro argument cannot be edited for this selection" }
+      next := e.idx
+      continue
+    let termHole := site.isOfKind ``Parser.Term.sorry
+    let delimited := termHole && delimitsTermHole d.syn.core site
+    let makeEdit (tac : String) : Option Edit := do
+      let script := terminalScript tac
+      let text := if !termHole then script else if delimited then s!"by {script}" else s!"(by {script})"
+      return { start := b.idx, stop := e.idx, text }
+    match ← firstTerminalEdit s base cfg d tactics makeEdit (fun old new =>
+        new.errors ≤ old.errors && new.sorries < old.sorries) with
     | some (improved, edit) =>
       s := improved
       next := b.idx + edit.text.utf8ByteSize
     | none =>
-      s := unclosed s b
+      s := unclosed s d b
       next := e.idx
   -- Visit inner and later blocks first. Re-read their current syntax after each accepted edit.
   let mut before := s.content.utf8ByteSize + 1
   repeat
-    let some d := findDecl s.decls name | break
+    let some d := s.selectedAt slot | break
     let blocks ← openGoalBlocks s.p d
-    let eligible := blocks.filter fun (n, _) => n.getPos?.any (fun b => b.idx < before)
+    let eligible := blocks.filter fun (n, _) =>
+      n.getPos?.any (fun b => b.idx < before) && (!d.generated || generatedRepairSite s d n)
     let ordered := eligible.qsort fun a b => (a.1.getPos?.getD 0).idx > (b.1.getPos?.getD 0).idx
     let some (node, goals) := ordered[0]? | break
     let some b := node.getPos? | break
     before := b.idx
-    let makeEdit := fun tac => appendTacticEdit s.content node (if goals > 1 then s!"all_goals {tac}" else tac)
-    match ← firstTerminalEdit s base cfg d tactics makeEdit (fun old new => new.errors < old.errors && new.sorries ≤ old.sorries) with
+    let makeEdit := fun tac =>
+      let script := terminalScript tac
+      appendTacticEdit s.content node (if goals > 1 then s!"all_goals {script}" else script)
+    match ← firstTerminalEdit s base cfg d tactics makeEdit (fun old new =>
+        new.errors < old.errors && new.sorries ≤ old.sorries) with
     | some (improved, _) => s := improved
-    | none => s := unclosed s b
+    | none => s := unclosed s d b
   return s
 
-def runRepairs (base : BaseEnv) (cfg : ProcessConfig) (s0 : RepairState) (names : Array Name)
-    (passes : Array String) (terminalTactics : Array String) : IO RepairState := do
+private def extraneousTacticEdits (s : RepairState) (d : Decl) : IO (Array Edit) := do
+  let stx := if d.generated then d.syn.core else d.cmd.stx
+  let mut edits := #[]
+  for m in d.cmd.messages do
+    if m.severity != .error then continue
+    let text ← m.data.toString
+    if !(text.startsWith "No goals to be solved" || text.startsWith "no goals to be proved" || text.startsWith "no goals") then continue
+    let pos := s.p.inputCtx.fileMap.ofPosition m.pos
+    if !d.syn.containsPos pos then continue
+    let some seq := innermostAt stx pos (fun n => isTacticSeq n && (seqTactics n).any (·.getPos? == some pos)) | continue
+    let some t := (seqTactics seq).find? (·.getPos? == some pos) | continue
+    let some edit := truncateSeqEdit s.content seq t | continue
+    if d.generated && !d.syn.body?.any (fun body =>
+      unsharedWrittenProofRange s.decls d body edit.start edit.stop) then continue
+    edits := edits.push edit
+  return edits
+
+private def sorryInsertions (s : RepairState) (decls : Array Decl) : IO (Array Edit × Nat) := do
+  let mut insertions : Std.HashMap Nat String := {}
+  let mut count := 0
+  for d in decls do
+    let blocks := (← openGoalBlocks s.p d).qsort fun a b =>
+      (a.1.getPos?.getD 0).idx > (b.1.getPos?.getD 0).idx
+    for (node, goals) in blocks do
+      let tac := if goals > 1 then "all_goals sorry" else "sorry"
+      let some edit := appendTacticEdit s.content node tac | continue
+      if d.generated then
+        let some (start, stop) := invocationRange d.cmd node | continue
+        unless start ≤ edit.start && edit.stop ≤ stop && d.syn.body?.any (fun body =>
+          unsharedWrittenProofRange s.decls d body start stop) do continue
+      -- Co-located insertions run from the innermost block outwards.
+      let text := insertions.getD edit.start "" ++ edit.text
+      insertions := insertions.insert edit.start text
+      count := count + 1
+  return (insertions.toArray.map fun (pos, text) => ⟨pos, pos, text⟩, count)
+
+private def applyGeneratedProofRepair (s : RepairState) (base : BaseEnv) (cfg : ProcessConfig)
+    (d : Decl) (edits : Array Edit) (pass : String) (count : Nat)
+    (allowTargetSorries := false) : IO RepairState := do
+  if edits.isEmpty then return s
+  let trial ← s.apply base cfg edits
+  let some changed := editedDecl? trial d edits | return s
+  unless (declHealth trial.p changed).errors < (declHealth s.p d).errors &&
+    (← preservesRepair s trial d edits allowTargetSorries) do return s
+  return (List.range count).foldl (fun state _ => state.bump pass) trial
+
+def runRepairs (base : BaseEnv) (cfg : ProcessConfig) (s0 : RepairState)
+    (passes : Array String) (terminalTactics : Array String)
+    (selectedOptionsOnly : Bool := false) : IO RepairState := do
   let mut s := s0
   let fm (s : RepairState) := s.p.inputCtx.fileMap
   for pass in repairs do
     if !passes.contains pass then continue
     match pass with
     | "remove_unknown_options" =>
-      let mut edits : Array Edit := #[]
-      for cmd in s.p.cmds do
-        for m in cmd.messages do
-          if m.severity != .error then continue
-          let text ← m.data.toString
-          if !(text.startsWith "unknown option" || text.startsWith "Unknown option") then continue
-          let pos := (fm s).ofPosition m.pos
-          let some node := setOptionNodeAt? cmd pos | continue
-          if node.isOfKind ``Parser.Command.set_option then
-            if let some (b, e) := commandSpan s.content node then edits := edits.push { start := b, stop := e, text := "" }
-          else
-            -- `set_option … in <inner>`: drop the prefix, keep the inner part.
-            let inner := node.getArgs.back!
-            let (some b, some ib) := (node.getPos?, inner.getPos?) | continue
-            edits := edits.push { start := b.idx, stop := ib.idx, text := "" }
-      for _ in edits do s := s.bump pass
-      s ← s.apply base cfg edits
+      -- In a term or tactic, an unknown outer option can prevent the inner
+      -- code from elaborating. Re-read the diagnostics after each batch.
+      repeat
+        let mut edits : Array Edit := #[]
+        for cmd in s.p.cmds do
+          for m in cmd.messages do
+            if m.severity != .error then continue
+            let text ← m.data.toString
+            if !(text.startsWith "unknown option" || text.startsWith "Unknown option") then continue
+            let pos := (fm s).ofPosition m.pos
+            let some node := setOptionNodeAt? cmd pos | continue
+            if selectedOptionsOnly && !optionAffectsSelection s cmd node pos then continue
+            let span := if node.isOfKind ``Parser.Command.set_option then commandSpan s.content node
+              else do
+                let b ← node.getPos?
+                let inner ← node.getArgs.back?
+                let first ← inner.getPos?
+                return (b.idx, first.idx)
+            let some (begin, stop) := span | continue
+            if begin < stop && !edits.any (fun e => e.start == begin && e.stop == stop) then
+              edits := edits.push { start := begin, stop, text := "" }
+        if edits.isEmpty then break
+        s ← s.apply base cfg edits
+        for _ in edits do s := s.bump pass
     | "enable_autoImplicit" | "relax_defeq_transparency" =>
-      let optionName := if pass == "enable_autoImplicit" then "autoImplicit true" else "backward.isDefEq.respectTransparency false"
+      let (optionName, optionValue) := if pass == "enable_autoImplicit" then
+        (`autoImplicit, "true")
+      else
+        (`backward.isDefEq.respectTransparency, "false")
       let available ← (do
         try
-          let _ ← getOptionDecl (if pass == "enable_autoImplicit" then `autoImplicit else `backward.isDefEq.respectTransparency)
+          let _ ← getOptionDecl optionName
           pure true
         catch _ => pure false : IO Bool)
       if !available then continue
-      for name in names do
-        let some d := findDecl s.decls name | continue
+      for slot in [:s.selectedLocations.size] do
+        let some d := s.selectedAt slot | continue
+        if d.generated then continue
         let h := declHealth s.p d
         if h.errors == 0 then continue
         if pass == "enable_autoImplicit" then
@@ -315,49 +570,48 @@ def runRepairs (base : BaseEnv) (cfg : ProcessConfig) (s0 : RepairState) (names 
             let t ← m.data.toString
             return m.severity == .error && (t.startsWith "unknown identifier" || t.startsWith "Unknown identifier")
           if !hasUnknown then continue
-        let edit : Edit := { start := d.cmd.startPos.idx, stop := d.cmd.startPos.idx, text := s!"set_option {optionName} in\n" }
+        let edit := commandOptionEdit d.cmd optionName optionValue
         if let some s' ← tryEdit s base cfg d edit (fun before after => after.errors == 0 || after.firstError > before.firstError) then
           s := s'.bump pass
     | "insert_sorries" =>
-      let mut edits : Array Edit := #[]
-      for d in selectedNow s names do
-        for (node, goals) in ← openGoalBlocks s.p d do
-          let tac := if goals > 1 then "all_goals sorry" else "sorry"
-          if let some e := appendTacticEdit s.content node tac then edits := edits.push e
-      for _ in edits do s := s.bump pass
+      let (edits, count) ← sorryInsertions s s.selectedWritten
+      for _ in [:count] do s := s.bump pass
       s ← s.apply base cfg edits
+      for slot in [:s.selectedLocations.size] do
+        let some d := s.selectedAt slot | continue
+        if !d.generated then continue
+        let (edits, count) ← sorryInsertions s #[d]
+        s ← applyGeneratedProofRepair s base cfg d edits pass count (allowTargetSorries := true)
     | "remove_extraneous_tactics" =>
       let mut edits : Array Edit := #[]
-      for d in selectedNow s names do
-        for m in d.cmd.messages do
-          if m.severity != .error then continue
-          let text ← m.data.toString
-          if !(text.startsWith "No goals to be solved" || text.startsWith "no goals to be proved" || text.startsWith "no goals") then continue
-          let pos := (fm s).ofPosition m.pos
-          if !d.syn.containsPos pos then continue
-          -- The sequence holding the tactic at the error.
-          let some seq := innermostAt d.cmd.stx pos (fun n => isTacticSeq n && (seqTactics n).any (·.getPos? == some pos)) | continue
-          let some t := (seqTactics seq).find? (·.getPos? == some pos) | continue
-          if let some e := truncateSeqEdit s.content seq t then edits := edits.push e
+      for d in s.selectedWritten do edits := edits ++ (← extraneousTacticEdits s d)
       for _ in edits do s := s.bump pass
       s ← s.apply base cfg edits
+      for slot in [:s.selectedLocations.size] do
+        let some d := s.selectedAt slot | continue
+        if !d.generated then continue
+        let generatedEdits := orderedEdits (← extraneousTacticEdits s d)
+        s ← applyGeneratedProofRepair s base cfg d generatedEdits pass generatedEdits.size
     | "apply_terminal_tactics" =>
-      for name in names do s ← terminalRepairs base cfg s name terminalTactics
+      for slot in [:s.selectedLocations.size] do s ← terminalRepairs base cfg s slot terminalTactics
     | "replace_unsafe_tactics" =>
-      for name in names do
+      for slot in [:s.selectedLocations.size] do
         let mut next := 0
         repeat
-          let some d := findDecl s.decls name | break
-          let some (_, b, e) := nextRepairSite? d.syn.core next (fun n => n.getKind.toString.endsWith "nativeDecide") | break
+          let some d := s.selectedAt slot | break
+          let some (site, b, e) := nextRepairSite? d.syn.core next
+            (fun n => n.getKind.toString.endsWith "nativeDecide") | break
           let edit : Edit := { start := b.idx, stop := e.idx, text := "decide +kernel" }
-          match ← tryEdit s base cfg d edit (fun before after => after.errors ≤ before.errors && after.sorries ≤ before.sorries) with
-          | some s' =>
-            s := s'.bump pass
-            next := b.idx + edit.text.utf8ByteSize
-          | none =>
-            let line := ((fm s).toPosition b).line
-            s := { s with tool := s.tool.error s!"replace_unsafe_tactics: native_decide at line {line} in '{name}' could not be replaced by decide +kernel" }
-            next := e.idx
+          let trial ← if d.generated && !generatedRepairSite s d site then pure none
+            else tryEdit s base cfg d edit (fun before after => after.errors ≤ before.errors && after.sorries ≤ before.sorries)
+          if let some improved := trial then
+            if !d.generated || (← preservesRepair s improved d #[edit]) then
+              s := improved.bump pass
+              next := b.idx + edit.text.utf8ByteSize
+              continue
+          let line := ((fm s).toPosition b).line
+          s := { s with tool := s.tool.error s!"replace_unsafe_tactics: native_decide at line {line} in '{d.userName}' could not be replaced by decide +kernel" }
+          next := e.idx
     | _ => pure ()
   return s
 
@@ -372,12 +626,11 @@ def repairProofs : Tool := fun base args cancelTk? => do
   let terminal := (← Args.strList? args "terminal_tactics").getD #["grind"]
   let cfg := common.toConfig cancelTk?
   let p ← runProcess base cfg content common.timeoutSeconds
-  let decls ← tryIO (collectDecls p)
-  let chosen ← selectedDecls base cfg content sel p decls
-  let names := chosen.map (·.userName)
-  let s0 : RepairState := { content := p.content, p, decls }
-  let s ← tryIO (runRepairs base cfg s0 names passes terminal)
-  let lean ← tryIO s.p.leanMessages
+  let decls ← stableGeneratedNames <$> tryIO (collectElaboratedDecls p)
+  let chosen ← selectedDecls p sel decls
+  let s0 := ({ content := p.content, p, decls, includeGenerated := true } : RepairState).select chosen
+  let s ← tryLeanIO common.timeoutSeconds (runRepairs base cfg s0 passes terminal sel.isActive)
+  let lean ← tryLeanIO common.timeoutSeconds (s.p.leanMessages cancelTk?)
   let mut tool := s.tool
   if p.headerSubstituted then
     tool := tool.info "The imports did not match the environment's default header; the default header was substituted (ignore_imports=true)"
@@ -404,13 +657,13 @@ partial def leafTactics (env : Environment) (stx : Syntax) (acc : Array Syntax :
     let isTac := match cat with
       | some c => c.kinds.contains k && !isTacticSeq stx && k != ``Parser.Tactic.nestedTactic && k != ``Parser.Tactic.paren
       | none => false
+    let before := acc.size
     let acc := args.foldl (fun acc a => leafTactics env a acc) acc
-    let hasTacticChild := args.any fun a => (leafTactics env a #[]).size > 0
-    if isTac && (!hasTacticChild || k.toString.endsWith "«tactic_<;>_»") then acc.push stx else acc
+    if isTac && (acc.size == before || k.toString.endsWith "«tactic_<;>_»") then acc.push stx else acc
   | _ => acc
 
 /-- Edit deleting a tactic: its whole line when it stands alone, otherwise the tactic and the
-separator before it. -/
+adjacent separator. Preserve comments before a following separator. -/
 def deleteTacticEdit (src : String) (t : Syntax) : Option Edit := do
   let b ← t.getPos?
   let e ← t.getTailPos?
@@ -420,32 +673,91 @@ def deleteTacticEdit (src : String) (t : Syntax) : Option Edit := do
   if onlyOnLine then
     let stop := if byteAt? src e.idx == some 10 then e.idx + 1 else e.idx
     return { start := lineStart, stop, text := "" }
-  -- `a; b` or `a <;> b`: remove the separator too.
   let mut start := b.idx
   let mut i := b.idx
   while i > 0 && (byteAt? src (i - 1) == some 32) do i := i - 1
   if i ≥ 3 && byteSlice src (i - 3) i == "<;>" then start := i - 3
   else if i ≥ 1 && byteSlice src (i - 1) i == ";" then start := i - 1
+  else
+    -- The first tactic in an inline sequence has its separator on the right.
+    let separator := (t.getTrailingTailPos?.getD e).idx
+    if byteAt? src separator == some 59 then
+      let horizontalSpace (pos : Nat) := byteAt? src pos == some 32 || byteAt? src pos == some 9
+      let mut first := e.idx
+      while horizontalSpace first do first := first + 1
+      let mut stop := separator + 1
+      if first == separator then
+        while horizontalSpace stop do stop := stop + 1
+      return { start, stop, text := byteSlice src first separator }
   while start > 0 && byteAt? src (start - 1) == some 32 do start := start - 1
   return { start, stop := e.idx, text := "" }
 
+/-- Drop a simp argument and its separator, keeping the comments between the tokens. -/
+def deleteSimpArgEdit (src : String) (stx : Syntax) (pos : RawPos) : Option Edit := do
+  let target := fun arg : Syntax =>
+    arg.isOfKind ``Parser.Tactic.simpLemma && arg.getPos? == some pos
+  -- The parser places each argument next to its comma in one separator array.
+  let list ← innermostAt stx pos fun node => node.isOfKind nullKind && node.getArgs.any target
+  let items := list.getArgs
+  let index ← items.findIdx? target
+  let arg ← items[index]!.getRange?
+  let commaAt := fun i => do
+    let tok ← items[i]?
+    guard (tok.getAtomVal == ",")
+    tok.getRange?
+  let spacesOnly := fun s : String => s.toList.all (· == ' ')
+  if let some comma := commaAt (index + 1) then
+    let gap := byteSlice src arg.stop.idx comma.start.idx
+    if spacesOnly gap then
+      let mut stop := comma.stop.idx
+      while byteAt? src stop == some 32 do stop := stop + 1
+      return ⟨arg.start.idx, stop, ""⟩
+    return ⟨arg.start.idx, comma.stop.idx, gap⟩
+  if let some comma := commaAt (index - 1) then
+    let gap := byteSlice src comma.stop.idx arg.start.idx
+    return ⟨comma.start.idx, arg.stop.idx, if spacesOnly gap then "" else gap⟩
+  return ⟨arg.start.idx, arg.stop.idx, ""⟩
+
+/-- Re-elaboration can close a goal with a different fallback tactic. Check the selected
+declaration and its consumers with the same kernel comparison used by verify_proof. -/
+private def trySimplification (s : RepairState) (base : BaseEnv) (cfg : ProcessConfig)
+    (d : Decl) (edits : Array Edit) : IO (Option RepairState) := do
+  if d.generated then
+    let some body := d.syn.body? | return none
+    unless edits.all (fun e => unsharedWrittenProofRange s.decls d body e.start e.stop) do return none
+  let trial ← s.apply base cfg edits
+  let some changed := editedDecl? trial d edits | return none
+  let health := declHealth trial.p changed
+  if health.errors > 0 || health.sorries > (declHealth s.p d).sorries then return none
+  if !(← preservesErrors s.p trial.p #[edits]) then return none
+  if d.generated then
+    let before := Std.HashSet.ofArray #[d.cmd.index]
+    let after := Std.HashSet.ofArray #[changed.cmd.index]
+    if (← generatedDeclarationChange s.p trial.p s.decls before false after).isSome then return none
+  let affected := s.decls.filter (fun old => old.cmd.index ≥ d.cmd.index)
+  let candidates ← requiredDecls trial.p (trial.decls.filter (fun newDecl => newDecl.cmd.index ≥ changed.cmd.index))
+  let key (item : Required) := if item.decl.generated then item.decl.userName else item.name
+  let mut byName : Std.HashMap Name Required := {}
+  for cand in candidates do byName := byName.insert (key cand) cand
+  for req in ← requiredDecls s.p affected do
+    let some cand := byName.get? (key req) | return none
+    -- Even an incomplete definition must retain the value it currently computes.
+    let errors ← compareDecl cand.decl.env trial.p.opts true #[] { req with sorriedDef := false } (some cand) false
+    if !errors.isEmpty then return none
+  return some trial
+
 /-- A binder unused in its own declaration can still be supplied by name later in the file. -/
 private def renameUnusedBinders (s : RepairState) (base : BaseEnv) (cfg : ProcessConfig)
-    (edits : Array Edit) : IO RepairState := do
-  let accepts (p : Processed) : IO Bool := do
-    if !p.hasErrors then return true
-    if !s.p.hasErrors then return false
-    return (← p.leanMessages).errors == (← s.p.leanMessages).errors
-  let mut batch ← s.apply base cfg edits
-  if ← accepts batch.p then
-    for _ in edits do batch := batch.bump "rename_unused_vars"
-    return batch
+    (d : Decl) (edits : Array Edit) : IO RepairState := do
+  if let some batch ← trySimplification s base cfg d edits then
+    return edits.foldl (fun kept _ => kept.bump "rename_unused_vars") batch
   if edits.size == 1 then return s
   -- Work right to left so the remaining byte offsets refer to the original binders.
   let mut kept := s
   for e in edits.qsort (fun a b => a.start > b.start) do
-    let trial ← kept.apply base cfg #[e]
-    if ← accepts trial.p then kept := trial.bump "rename_unused_vars"
+    let some current := findDeclAt kept.decls (repairLocation d) | break
+    if let some trial ← trySimplification kept base cfg current #[e] then
+      kept := trial.bump "rename_unused_vars"
   return kept
 
 /-- Use the same text and range as Lean's editor action, including multiline replacements. -/
@@ -494,21 +806,25 @@ def simplifyTheorems : Tool := fun base args cancelTk? => do
     if !simplifications.contains r then userError s!"invalid args: simplifications: unknown simplification '{r}'"
   let cfg := common.toConfig cancelTk?
   let p ← runProcess base cfg content common.timeoutSeconds
-  let decls ← tryIO (collectDecls p)
-  let chosen ← selectedDecls base cfg content sel p decls
-  let names := chosen.map (·.userName)
-  let mut s : RepairState := { content := p.content, p, decls, stats := simplifications.map (·, 0) }
+  let decls ← stableGeneratedNames <$> tryIO (collectElaboratedDecls p)
+  let chosen ← selectedDecls p sel decls
+  let state : RepairState := {
+    content := p.content
+    p := p
+    decls := decls
+    includeGenerated := true
+    stats := simplifications.map (·, 0) }
+  let mut s := state.select chosen
   let mut iterations := 0
   while iterations < 10 do
     let beforeRound := s.content
     iterations := iterations + 1
-    for name in names do
-      let some d := findDecl s.decls name | continue
+    for slot in [:s.selectedLocations.size] do
+      let some d := s.selectedAt slot | continue
       let some body := d.syn.body? | continue
       if (declHealth s.p d).errors > 0 then continue
       let beforeDecl := s.content
       let env := d.cmd.envAfter
-      let better (before after : DeclHealth) := after.errors == 0 && after.sorries ≤ before.sorries
       if passes.contains "remove_unused_tactics" then
         -- Try deleting each leaf tactic, last first; stop at the first success (positions move).
         let leaves := (leafTactics env body).filter fun t => !t.isOfKind ``Parser.Tactic.tacticSorry
@@ -528,7 +844,8 @@ def simplifyTheorems : Tool := fun base args cancelTk? => do
                 pure { start := ae.idx, stop := e.idx, text := "" }
             else deleteTacticEdit s.content t
           let some edit := edit? | continue
-          if let some s' ← tryIO (tryEdit s base cfg d edit better) then
+          if let some s' ← tryLeanIO common.timeoutSeconds
+              (trySimplification s base cfg d #[edit]) then
             s := s'.bump "remove_unused_tactics"
             break
         if s.content != beforeDecl then continue
@@ -536,7 +853,8 @@ def simplifyTheorems : Tool := fun base args cancelTk? => do
         let haves := (haveNodes body).qsort fun a b => (a.getPos?.getD 0).idx > (b.getPos?.getD 0).idx
         for h in haves do
           let some edit := deleteTacticEdit s.content h | continue
-          if let some s' ← tryIO (tryEdit s base cfg d edit better) then
+          if let some s' ← tryLeanIO common.timeoutSeconds
+              (trySimplification s base cfg d #[edit]) then
             s := s'.bump "remove_unused_haves"
             break
         if s.content != beforeDecl then continue
@@ -557,14 +875,15 @@ def simplifyTheorems : Tool := fun base args cancelTk? => do
           if byteSlice s.content b.idx e.idx == "_" then continue
           edits := edits.push { start := b.idx, stop := e.idx, text := "_" }
         if !edits.isEmpty then
-          let s' ← tryIO (renameUnusedBinders s base cfg edits)
+          let s' ← tryLeanIO common.timeoutSeconds (renameUnusedBinders s base cfg d edits)
           if s'.content != s.content then
             s := s'
             continue
       if passes.contains "apply_try_this" then
         for edit in ← tryIO (suggestedEdits s.p d body) do
           if byteSlice s.content edit.start edit.stop == edit.text then continue
-          if let some s' ← tryIO (tryEdit s base cfg d edit better) then
+          if let some s' ← tryLeanIO common.timeoutSeconds
+              (trySimplification s base cfg d #[edit]) then
             s := s'.bump "apply_try_this"
             break
         if s.content != beforeDecl then continue
@@ -575,27 +894,13 @@ def simplifyTheorems : Tool := fun base args cancelTk? => do
           if !(text.startsWith "This simp argument is unused" || (text.splitOn "unused simp arg").length > 1) then continue
           let pos := s.p.inputCtx.fileMap.ofPosition m.pos
           if !d.syn.containsPos pos then continue
-          -- The argument node at the position, inside a `[...]` list: drop it with its comma.
-          let some arg := innermostAt d.cmd.stx pos (fun n => n.getPos? == some pos && n.getKind.toString.endsWith "simpLemma") | continue
-          let (some b, some e) := (arg.getPos?, arg.getTailPos?) | continue
-          let mut start := b.idx
-          let mut stop := e.idx
-          -- Prefer removing a following comma, else a preceding one.
-          let mut j := stop
-          while byteAt? s.content j == some 32 do j := j + 1
-          if byteAt? s.content j == some 44 then
-            stop := j + 1
-            while byteAt? s.content stop == some 32 do stop := stop + 1
-          else
-            let mut i := start
-            while i > 0 && byteAt? s.content (i - 1) == some 32 do i := i - 1
-            if i > 0 && byteAt? s.content (i - 1) == some 44 then start := i - 1
-          let edit : Edit := { start, stop, text := "" }
-          if let some s' ← tryIO (tryEdit s base cfg d edit better) then
+          let some edit := deleteSimpArgEdit s.content d.cmd.stx pos | continue
+          if let some s' ← tryLeanIO common.timeoutSeconds
+              (trySimplification s base cfg d #[edit]) then
             s := s'.bump "apply_linter_hints"
             break
     if s.content == beforeRound then break
-  let lean ← tryIO s.p.leanMessages
+  let lean ← tryLeanIO common.timeoutSeconds (s.p.leanMessages cancelTk?)
   let mut tool : Msgs := {}
   tool := tool.info s!"simplify_theorems completed in {iterations} iterations"
   if p.headerSubstituted then
