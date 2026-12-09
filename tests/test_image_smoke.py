@@ -139,21 +139,30 @@ class MountedProof(unittest.TestCase):
 
 
 class EngineSmoke(unittest.TestCase):
-    def test_installed_cli_checks_proof_outcomes_with_the_bundled_imports(self):
+    def exercise(self, name, *, rejected_case=None):
         failed = ["eureka_smoke_add"]
         expected = {"valid": (True, []), "invalid": (False, failed), "incomplete": (True, failed),
                     "explicit": (True, []), "verified": (True, []), "placeholder": (False, failed), "changed": (False, failed)}
+        if name == "aeneas":
+            for mode in ["cached", "explicit"]:
+                expected.update({
+                    f"{mode}-library-check": (True, []),
+                    f"{mode}-library-proof": (True, []),
+                    f"{mode}-library-placeholder": (False, ["eureka_byte_wrap"]),
+                })
 
         def worker(command, **kwargs):
             if "--entrypoint" in command:
                 self.assertEqual(command[-4:], ["--entrypoint", "cat", "fixture", "/project/.engine-imports"])
                 return "import Init\n"
+            self.assertEqual(command[command.index("--network") + 1], "none")
+            self.assertEqual(command[command.index("--pull") + 1], "never")
             invalid, *cases, erase, lift = map(json.loads, kwargs["input"].splitlines())
             self.assertEqual(invalid, {"id": "fractional", "tool": "check",
                                        "args": {**cases[0]["args"], "verbosity": 1.5}})
             self.assertEqual([r["id"] for r in cases], list(expected))
-            self.assertEqual([r["tool"] for r in cases], ["check"] * 4 + ["verify_proof"] * 3)
-            self.assertTrue(all(r["args"]["content"].startswith("import Init\n") for r in cases if r["id"] != "explicit"))
+            self.assertEqual([r["tool"] for r in cases[:7]], ["check"] * 4 + ["verify_proof"] * 3)
+            self.assertTrue(all(r["args"]["content"].startswith("import Init\n") for r in cases[:7] if r["id"] != "explicit"))
             self.assertIn("= 3", cases[1]["args"]["content"])
             payloads = {r["id"]: r["args"] for r in cases}
             self.assertIs(payloads["explicit"]["ignore_imports"], False)
@@ -162,15 +171,25 @@ class EngineSmoke(unittest.TestCase):
             self.assertEqual(payloads["incomplete"]["content"], payloads["verified"]["formal_statement"])
             self.assertEqual(payloads["placeholder"]["content"], payloads["placeholder"]["formal_statement"])
             self.assertNotEqual(payloads["changed"]["formal_statement"], payloads["changed"]["content"])
+            if name == "aeneas":
+                published = (ROOT / "engine/docs/examples/aeneas.lean").read_text().rstrip("\n")
+                self.assertEqual([r["tool"] for r in cases[7:]], ["check", "verify_proof", "verify_proof"] * 2)
+                for mode, ignore_imports in [("cached", True), ("explicit", False)]:
+                    check = payloads[f"{mode}-library-check"]
+                    verified = payloads[f"{mode}-library-proof"]
+                    placeholder = payloads[f"{mode}-library-placeholder"]
+                    self.assertEqual(check, {"content": published, "ignore_imports": ignore_imports})
+                    self.assertEqual(verified, {**check, "formal_statement": published.partition(":= by")[0] + ":= by sorry"})
+                    self.assertEqual(placeholder, {**verified, "content": verified["formal_statement"]})
             self.assertEqual((erase["id"], erase["tool"]), ("erase", "have2sorry"))
             self.assertEqual((lift["id"], lift["tool"]), ("lift", "have2lemma"))
             self.assertTrue(lift["args"]["reconstruct_callsite"])
             self.assertIn("have h : (have P := True; P) := trivial", erase["args"]["content"])
             self.assertIn("have localCount := (2 : Nat)", lift["args"]["content"])
             self.assertEqual(kwargs["timeout"], 480)
-            return "\n".join(json.dumps(r) for r in [{"event": "ready", "environment": "core"},
+            return "\n".join(json.dumps(r) for r in [{"event": "ready", "environment": name or "core"},
                         {"id": "fractional", "result": {"user_error": "invalid args: verbosity: Nat expected"}},
-                        *[{"id": key, "result": {"okay": okay, "failed_declarations": failures,
+                        *[{"id": key, "result": {"okay": not okay if key == rejected_case else okay, "failed_declarations": failures,
                                                  "content": payloads[key]["content"] + "\n"}}
                           for key, (okay, failures) in expected.items()],
                         {"id": "erase", "result": {"content": erase["args"]["content"].replace(":= trivial", ":= sorry") + "\n",
@@ -179,7 +198,36 @@ class EngineSmoke(unittest.TestCase):
                                                  "lean_messages": {"errors": []}, "tool_messages": {"errors": [],
                                                      "warnings": ["kept a data-valued goal in place: Nat"]}}}])
         with patch("subprocess.check_output", side_effect=worker), patch.object(sys, "argv", ["smoke", "engine", "fixture"]):
-            runpy.run_path(str(ROOT / "scripts/smoke.py"), run_name="__main__")
+            if name is None:
+                runpy.run_path(str(ROOT / "scripts/smoke.py"), run_name="__main__")
+            else:
+                smoke.verify("fixture", "engine", name)
+
+    def test_installed_cli_checks_proof_outcomes_with_the_bundled_imports(self):
+        self.exercise(None)
+
+    def test_specialist_qualification_replays_the_pinned_proof_in_both_import_modes(self):
+        self.exercise("aeneas")
+
+    def test_specialist_qualification_fails_if_the_explicit_imports_accept_a_placeholder(self):
+        with self.assertRaisesRegex(ValueError, "explicit-library-placeholder"):
+            self.exercise("aeneas", rejected_case="explicit-library-placeholder")
+
+    def test_specialist_examples_match_the_non_mathlib_catalog(self):
+        catalog = json.loads((ROOT / "engine/environments.json").read_text())
+        specialists = {row["name"]: row["imports"] for row in catalog["environments"] if row["repo_url"]}
+        self.assertEqual(smoke.SPECIALIST_ENVIRONMENTS, specialists.keys())
+        for name, imports in specialists.items():
+            with self.subTest(name=name):
+                cases = smoke.specialist_cases(name)
+                self.assertEqual(len(cases), 6)
+                self.assertTrue(cases[0][2]["content"].startswith(imports + "\n"))
+
+    def test_specialist_example_must_have_a_named_tactic_proof(self):
+        for source in ["theorem x : True := trivial", "example : True := by trivial"]:
+            with self.subTest(source=source), patch.object(Path, "read_text", return_value=source):
+                with self.assertRaisesRegex(ValueError, "expected a named theorem with a tactic proof"):
+                    smoke.specialist_cases("aeneas")
 
     def test_large_environment_uses_its_own_timeout_and_expected_name(self):
         with patch("subprocess.check_output", return_value="import Foo"), patch.object(smoke, "verify_engine") as provider:

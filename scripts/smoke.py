@@ -11,6 +11,29 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from beam.smoke import smoke as beam_smoke
 
 
+ENGINE_EXAMPLES = Path(__file__).resolve().parents[1] / 'engine/docs/examples'
+SPECIALIST_ENVIRONMENTS = {'aeneas', 'cslib', 'physlib', 'primegapslib', 'tauceti'}
+
+
+def specialist_cases(name):
+    source = (ENGINE_EXAMPLES / f'{name}.lean').read_text(encoding='utf-8').rstrip('\n')
+    declaration, separator, _ = source.partition(':= by')
+    theorem = re.search(r'^theorem (\w+)', declaration, re.MULTILINE)
+    if not separator or theorem is None:
+        raise ValueError(f'{name}: expected a named theorem with a tactic proof')
+    placeholder = declaration + ':= by sorry'
+    cases = []
+    for mode, ignore_imports in [('cached', True), ('explicit', False)]:
+        complete = {'content': source, 'ignore_imports': ignore_imports}
+        cases.extend([
+            (f'{mode}-library-check', 'check', complete, True, []),
+            (f'{mode}-library-proof', 'verify_proof', {**complete, 'formal_statement': placeholder}, True, []),
+            (f'{mode}-library-placeholder', 'verify_proof',
+             {**complete, 'formal_statement': placeholder, 'content': placeholder}, False, [theorem[1]]),
+        ])
+    return cases
+
+
 def verify_engine(command, imports, name, timeout):
     proof_name = 'eureka_smoke_add'
     declaration = f'{imports}\ntheorem {proof_name} : '
@@ -27,6 +50,8 @@ def verify_engine(command, imports, name, timeout):
         ('changed', 'verify_proof', {'formal_statement': statement,
                                     'content': declaration + 'True := trivial'}, False, [proof_name]),
     ]
+    if name in SPECIALIST_ENVIRONMENTS:
+        cases.extend(specialist_cases(name))
     typed = (f'{imports}\ntheorem eureka_smoke_local_type : True := by\n'
              '  have h : (have P := True; P) := trivial\n  exact h')
     data = (f'{imports}\ntheorem eureka_smoke_local_value : True := by\n'
@@ -51,7 +76,8 @@ def verify_engine(command, imports, name, timeout):
         result = response.get('result', {})
         if response.get('id') != key or result.get('okay') is not okay or result.get('failed_declarations') != failed:
             raise ValueError(f'Unexpected Engine proof result for {key}: {response}')
-        if key in ('valid', 'explicit') and result.get('content') != args['content'] + '\n':
+        checks_source = key in ('valid', 'explicit') or key.endswith('-library-check')
+        if checks_source and result.get('content') != args['content'] + '\n':
             raise ValueError('Engine checked a different source or import header than the bundled proof')
 
     for response, key, expected in [

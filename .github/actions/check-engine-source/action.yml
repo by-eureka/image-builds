@@ -13,7 +13,14 @@ runs:
           exit 1
         fi
         tree=$(gh api "repos/by-eureka/eureka-engine/git/trees/$revision?recursive=1")
-        for path in lean gateway/tools.json tests/contracts/invalid-tool-inputs.json; do
+        examples=(
+          docs/examples/aeneas.lean
+          docs/examples/cslib.lean
+          docs/examples/physlib.lean
+          docs/examples/primegapslib.lean
+          docs/examples/tauceti.lean
+        )
+        for path in lean gateway/tools.json tests/contracts/invalid-tool-inputs.json "${examples[@]}"; do
           upstream=$(jq -er --arg path "$path" '.tree[] | select(.path == $path) | .sha' <<< "$tree")
           vendored=$(git rev-parse "HEAD:engine/$path")
           if [[ "$vendored" != "$upstream" ]]; then
