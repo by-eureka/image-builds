@@ -26,6 +26,10 @@ def sourceEdits : IO Unit := do
     "!αβ\nx𝔸y\nend"
   eqValue "overlapping edit skipped, adjacent edit applied"
     (applyEdits "abcdef" #[⟨2, 5, "bad"⟩, ⟨0, 3, "A"⟩, ⟨3, 4, "B"⟩]) "ABef"
+  let edits := orderedEdits #[⟨2, 5, "bad"⟩, ⟨4, 4, "𝔸"⟩, ⟨0, 3, "A"⟩, ⟨3, 4, "B"⟩]
+  eqValue "position inside a replacement disappears" (editedPosition? edits 2) none
+  eqValue "position at a multibyte insertion moves with its original text" (editedPosition? edits 4) (some 6)
+  eqValue "surviving position after a skipped edit" (editedPosition? edits 5) (some 7)
 
   eqValue "line ends are byte offsets" (lineEnds src) #[4, 13]
   eqValue "unterminated final line" (lineEnds "a\nβ") #[1, 4]
@@ -45,16 +49,73 @@ def sourceEdits : IO Unit := do
   eqValue "generated lemma avoids existing names" (freshLemmaName #["h", "h_2", "h_1"] "h") "h_3"
   eqValue "free lemma name" (freshLemmaName #["h_1"] "h") "h"
 
+private def renameSource (base : BaseEnv) (body : String) (mapping : List (String × String)) :
+    IO (String × Array String) := do
+  let args := Json.mkObj [("content", "import Init\n" ++ body),
+    ("declarations", Json.mkObj (mapping.map fun (a, b) => (a, toJson b)))]
+  let .ok result ← (rename base args none).run | throw <| IO.userError "rename failed"
+  let source ← IO.ofExcept (result.getObjValAs? String "content")
+  let messages ← IO.ofExcept (result.getObjVal? "tool_messages")
+  let errors ← IO.ofExcept (messages.getObjValAs? (Array String) "errors")
+  return (source, errors)
+
+def generatedDeclarationRenames (env : Environment) : IO Unit := do
+  let base : BaseEnv := { name := "core", headerText := "import Init", imports := #[{ module := `Init }], env }
+  let invocation := r#"macro "emitClaim " claim:ident : command =>
+  `(command| theorem $claim : True := trivial)
+namespace Claims
+emitClaim α
+theorem dependent : True := α
+end Claims
+"#
+  let (source, errors) ← renameSource base invocation [("Claims.α", "Claims.renamed")]
+  eqValue "macro argument rename errors" errors #[]
+  let expected := invocation.replace "emitClaim α" "emitClaim renamed"
+    |>.replace "dependent : True := α" "dependent : True := renamed"
+  eqValue "rename the macro argument and its use" source ("import Init\n" ++ expected)
+  let checked ← process base {} (source ++ "\nexample : True := Claims.renamed\n")
+  unless !checked.hasErrors && checked.state.env.contains `Claims.renamed &&
+      !checked.state.env.contains `Claims.α do
+    throw <| IO.userError s!"renamed generated declaration did not compile: {source}"
+  let shared := r#"open Lean
+macro "emitBoth " claim:ident : command => do
+  let left := mkIdent `First
+  let right := mkIdent `Second
+  let a ← `(command| namespace $left)
+  let b ← `(command| namespace $right)
+  let d ← `(command| theorem $claim : True := trivial)
+  let e₁ ← `(command| end $left)
+  let e₂ ← `(command| end $right)
+  return ⟨mkNullNode #[a, d, e₁, b, d, e₂]⟩
+emitBoth original
+theorem retrieveFirst : True := First.original
+theorem retrieveSecond : True := Second.original
+"#
+  let (unchanged, errors) ← renameSource base shared [("First.original", "First.renamed")]
+  eqValue "keep a shared macro argument for an individual rename" unchanged ("import Init\n" ++ shared)
+  eqValue "shared argument diagnostic" errors #["Declaration 'First.original' shares its written macro argument"]
+  let (source, errors) ← renameSource base shared [
+    ("First.original", "First.renamed"), ("Second.original", "Second.renamed")]
+  eqValue "compatible shared argument rename" errors #[]
+  let checked ← process base {} source
+  unless !checked.hasErrors && checked.state.env.contains `First.renamed &&
+      checked.state.env.contains `Second.renamed && !checked.state.env.contains `First.original &&
+      !checked.state.env.contains `Second.original do
+    throw <| IO.userError s!"the shared macro argument did not rename both declarations: {source}"
+  let fixed := r#"open Lean
+macro "emitFixed" : command => do
+  let name := mkIdent `fixedProof
+  `(command| theorem $name : True := trivial)
+emitFixed
+theorem usesFixed : True := fixedProof
+"#
+  let (unchanged, errors) ← renameSource base fixed [("fixedProof", "renamed")]
+  eqValue "keep a macro invocation with no written name" unchanged ("import Init\n" ++ fixed)
+  eqValue "unwritten declaration diagnostic" errors #["Declaration 'fixedProof' has no written macro argument"]
+
 def declarationRenames (env : Environment) : IO Unit := do
   let base : BaseEnv := { name := "core", headerText := "import Init", imports := #[{ module := `Init }], env }
-  let run (body : String) (mapping : List (String × String)) := do
-    let args := Json.mkObj [("content", "import Init\n" ++ body),
-      ("declarations", Json.mkObj (mapping.map fun (a, b) => (a, toJson b)))]
-    let .ok r ← (rename base args none).run | throw <| IO.userError "rename failed"
-    let source ← IO.ofExcept (r.getObjValAs? String "content")
-    let messages ← IO.ofExcept (r.getObjVal? "tool_messages")
-    let errors ← IO.ofExcept (messages.getObjValAs? (Array String) "errors")
-    return (source, errors)
+  let run := renameSource base
   let original := "namespace P\ndef left := 7\ndef right := 3\n" ++
     "def read (right : Nat) := (left, right)\ndef pair := (left, right)\nend P"
   let (source, errors) ← run original [("P.left", "P.right"), ("P.right", "P.left")]
@@ -70,6 +131,84 @@ def declarationRenames (env : Environment) : IO Unit := do
   let (untouched, errors) ← run imported [("Nat.succ", "other")]
   eqValue "import-only name does not rewrite references" untouched ("import Init\n" ++ imported ++ "\n")
   eqValue "missing declaration" errors #["Declaration 'Nat.succ' not found"]
+
+  let renamedExports := "namespace Original\ndef old : Nat := 7\ndef stay : Nat := 8\n" ++
+    "def oldRoot : Nat := 5\nend Original\nnamespace Publication\n" ++
+    "export Original (old stay) -- keep this comment\nexport Original (oldRoot)\nend Publication\n" ++
+    "namespace Forwarded\nexport Original (old oldRoot)\nend Forwarded\n"
+  let readers := "example : Publication.renamed = 7 := rfl\n" ++
+    "example : Publication.stay = 8 := rfl\nexample : Publication.rootName = 5 := rfl\n" ++
+    "example : Forwarded.renamed = 7 := rfl\nexample : Forwarded.rootName = 5 := rfl\n"
+  for ending in ["\n", "\r\n"] do
+    let (renamed, messages) ← run (renamedExports.replace "\n" ending)
+      [("Original.old", "Destination.renamed"), ("Original.oldRoot", "rootName")]
+    eqValue "moved export diagnostics" messages #[]
+    let compiled ← process base {} (renamed ++ readers)
+    unless !compiled.hasErrors && (renamed.splitOn "-- keep this comment").length == 2 do
+      throw <| IO.userError s!"moving a declaration broke its export: {renamed}\n{(← compiled.leanMessages).errors}"
+
+  let declarations := "namespace Origin\ndef first : Nat := 7\ndef second : Nat := 8\nend Origin\n"
+  for (exports, mapping, readers) in [
+      ("export Origin (first second)",
+        [("Origin.first", "One.renamed"), ("Origin.second", "Two.next")],
+        "example : (renamed, next) = (7, 8) := rfl\n"),
+      ("namespace Public\nexport Origin (first second)\nend Public\n",
+        [("Origin.first", "Public.renamed")],
+        "example : (Public.renamed, Public.second) = (7, 8) := rfl\n")] do
+    let (renamed, messages) ← run (declarations ++ exports) mapping
+    eqValue "moved export diagnostics" messages #[]
+    let compiled ← process base {} (renamed ++ readers)
+    if compiled.hasErrors then
+      throw <| IO.userError s!"moving a declaration broke its export: {renamed}\n{(← compiled.leanMessages).errors}"
+
+  let inRoot := "namespace RootTest\ndef old : Nat := 5\nend RootTest\n" ++
+    "export RootTest (old /- retain inside -/) -- retain after\n"
+  let (renamed, messages) ← run inRoot [("RootTest.old", "rootName")]
+  eqValue "redundant export diagnostics" messages #[]
+  let compiled ← process base {} (renamed ++ "example : rootName = 5 := rfl\n")
+  unless !compiled.hasErrors && (renamed.splitOn "/- retain inside -/").length == 2 &&
+      (renamed.splitOn "-- retain after").length == 2 do
+    throw <| IO.userError s!"the redundant export survived or lost comments: {renamed}"
+
+  let scopedSource := "namespace Fixture\nsection\nlocal notation \"widget\" => (42 : Nat)\n" ++
+    "def old := 7\ndef read := old\nend\n" ++
+    "section\nlocal notation \"_root_.Fixture.widget\" => (99 : Nat)\n" ++
+    "def rooted := _root_.Fixture.old\nend\nend Fixture\n"
+  let (renamed, errors) ← run scopedSource [("Fixture.old", "Fixture.widget")]
+  eqValue "rename under local notation diagnostics" errors #[]
+  let reader := "example : Fixture.read = 7 := rfl\nexample : Fixture.rooted = 7 := rfl\n"
+  let compiled ← process base {} (renamed ++ reader)
+  unless !compiled.hasErrors && compiled.state.env.contains `Fixture.widget do
+    throw <| IO.userError s!"renaming under notation changed the proof: {renamed}\n{(← compiled.leanMessages).errors}"
+
+  let exports := "namespace Values\ndef old : Nat × Nat := (7, 8)\nend Values\n" ++
+    "namespace Public\nexport Values (old)\nend Public\n" ++
+    "namespace old\nexport Public (old)\nend old\n" ++
+    "def fromExport (Values : Nat) := Public.old.snd\n" ++
+    "def fromForwarded := old.old.fst\n" ++
+    "open Public renaming old -> chosen in\ndef fromLocal := chosen.fst\n"
+  let consumer := "example : fromExport 0 = 8 := rfl\n" ++
+    "example : fromForwarded = 7 := rfl\nexample : fromLocal = 7 := rfl\n" ++
+    "example : Public.renamed = old.renamed := rfl\n"
+  let original ← process base {} ("import Init\n" ++ exports ++ consumer.replace ".renamed" ".old")
+  unless !original.hasErrors do
+    throw <| IO.userError s!"the export fixture did not compile: {(← original.leanMessages).errors}"
+  let (renamed, errors) ← run exports [("Values.old", "Values.renamed")]
+  eqValue "exported rename diagnostics" errors #[]
+  let checked ← process base {} (renamed ++ consumer)
+  unless !checked.hasErrors && (renamed.splitOn "chosen.fst").length == 2 do
+    throw <| IO.userError s!"renaming broke an exported reference: {renamed}\n{(← checked.leanMessages).errors}"
+
+  let quoted := "namespace Values\ndef old : Nat := 5\nend Values\n" ++
+    "structure Box where\n  old : Nat\nopen Values in\n" ++
+    "macro \"openedFive\" : term => `(old)\n" ++
+    "macro \"localValue\" : term => `(let Values : Box := ⟨9⟩; Values.old)\n"
+  let (renamed, errors) ← run quoted [("Values.old", "Values.renamed")]
+  eqValue "rename in a macro quotation" errors #[]
+  let reader := "example : openedFive = 5 := rfl\nexample : localValue = 9 := rfl\n"
+  let compiled ← process base {} (renamed ++ reader)
+  unless !compiled.hasErrors && compiled.state.env.contains `Values.renamed do
+    throw <| IO.userError s!"renaming changed macro bindings: {renamed}\n{(← compiled.leanMessages).errors}"
 
   let recursiveSrc := "def tally (count count_1 : Nat) : Nat → Nat\n" ++
     "  | 0 => count_1\n  | n + 1 => tally count (count_1 + count) n -- preserve this comment\n"
@@ -90,5 +229,20 @@ def declarationRenames (env : Environment) : IO Unit := do
   let checked ← process base {} (renamed ++ "example : (pick (v := true) ⟨false⟩ ⟨true⟩ 3).item = false := rfl")
   unless !checked.hasErrors && (renamed.splitOn "/- self -/").length == 2 do
     throw <| IO.userError s!"indexed call or its source comment changed: {renamed}"
+
+  let cases := [
+    ("dependent projection",
+      "def old (pick : Nat) : (n : Nat) → Fin (n + 1)\n  | 0 => 0\n  | n+1 => (old pick n).castSucc\n",
+      "example : (pick 4 3).val = 0 := rfl"),
+    ("section parameter shadowed by a local definition",
+      "section\nvariable {α : Type u}\ndef old (pick : α) : Nat → α\n" ++
+        "  | 0 => pick\n  | n+1 => let α := true; if α then old pick n else pick\nend\n",
+      "example : pick 7 3 = 7 := rfl")]
+  for (label, declaration, consumer) in cases do
+    let (renamed, messages) ← run declaration [("old", "pick")]
+    eqValue label messages #[]
+    let compiled ← process base {} (renamed ++ consumer ++ "\n")
+    unless !compiled.hasErrors && compiled.state.env.contains `pick do
+      throw <| IO.userError s!"renaming lost the {label}: {renamed}\n{(← compiled.leanMessages).errors}"
 
 end Tests

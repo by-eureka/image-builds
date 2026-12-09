@@ -20,11 +20,67 @@ def repairEdits (env : Environment) : IO Unit := do
     repaired label source appended (appendTacticEdit source proof "done")
     repaired label source truncated (truncateSeqEdit source seq last)
     repaired label source onlySkip (truncateSeqEdit source seq first)
+  for (source, appended, truncated, onlySkip) in [
+      ("by\n  trace_state -- goal α stays visible\n  trivial -- close β",
+        "by\n  trace_state -- goal α stays visible\n  trivial -- close β\n  done",
+        "by\n  trace_state -- goal α stays visible", "by\n  skip"),
+      ("by\n  trace_state /- first /- nested -/ note -/ -- keep both\n  trivial /- final\n  note -/",
+        "by\n  trace_state /- first /- nested -/ note -/ -- keep both\n  trivial /- final\n  note -/\n  done",
+        "by\n  trace_state /- first /- nested -/ note -/ -- keep both", "by\n  skip"),
+      ("by { trace_state /- before -/; trivial /- after -/ }",
+        "by { trace_state /- before -/; trivial /- after -/\n     done }",
+        "by { trace_state /- before -/ }", "by { skip }"),
+      ("by trace_state; trivial -- keep this on trivial",
+        "by trace_state; trivial -- keep this on trivial\n   done",
+        "by trace_state", "by skip")] do
+    let proof ← IO.ofExcept (Parser.runParserCategory env `term source)
+    let some seq := proof.getArgs.find? isTacticSeq | throw <| IO.userError "missing comment fixture sequence"
+    let #[first, last] := seqTactics seq | throw <| IO.userError "expected two tactics around comments"
+    repaired "append near a comment" source appended (appendTacticEdit source proof "done")
+    repaired "keep the retained tactic's comment" source truncated (truncateSeqEdit source seq last)
+    repaired "drop comments on removed tactics" source onlySkip (truncateSeqEdit source seq first)
   let source := "by\n  skip\n  trivial"
   let proof ← IO.ofExcept (Parser.runParserCategory env `term source)
   let some seq := proof.getArgs.find? isTacticSeq | throw <| IO.userError "missing multiline sequence"
   let #[first, _] := seqTactics seq | throw <| IO.userError "expected two lines"
   repaired "delete whole tactic line" source "by\n  trivial" (deleteTacticEdit source first)
+  for (source, expected) in [
+      ("by skip; trivial", "by trivial"),
+      ("by skip;trivial", "by trivial"),
+      ("by { skip /- α /- ; -/ note -/; trivial }", "by { /- α /- ; -/ note -/ trivial }"),
+      ("by skip; /- keep β -/ trivial", "by /- keep β -/ trivial")] do
+    let proof ← IO.ofExcept (Parser.runParserCategory env `term source)
+    let some seq := proof.getArgs.find? isTacticSeq | throw <| IO.userError "missing inline sequence"
+    let #[first, _] := seqTactics seq | throw <| IO.userError "expected two inline tactics"
+    repaired "delete the first inline tactic" source expected (deleteTacticEdit source first)
+
+def simpArgumentEdits (env : Environment) : IO Unit := do
+  for (source, target, expected) in [
+      ("simp only [Nat.mul_one, Nat.add_zero]", "Nat.mul_one", "simp only [Nat.add_zero]"),
+      ("simp only [Nat.add_zero, Nat.mul_one]", "Nat.mul_one", "simp only [Nat.add_zero]"),
+      ("simp [usingLemma (1, 2) /- keep , -/, Nat.add_zero]", "usingLemma (1, 2)",
+        "simp [ /- keep , -/ Nat.add_zero]"),
+      ("simp [Nat.mul_one]", "Nat.mul_one", "simp []")] do
+    let tactic ← IO.ofExcept (Parser.runParserCategory env `tactic source)
+    let some arg := (findNodes tactic (·.isOfKind ``Parser.Tactic.simpLemma)).find?
+        (fun arg => stxText source arg == target)
+      | throw <| IO.userError s!"missing simp argument in {source}"
+    let some pos := arg.getPos? | throw <| IO.userError "missing argument location"
+    repaired "delete a parsed simp argument" source expected (deleteSimpArgEdit source tactic pos)
+    discard <| IO.ofExcept (Parser.runParserCategory env `tactic expected)
+    unless (deleteSimpArgEdit source tactic 0).isNone do
+      throw <| IO.userError "a position outside the argument list changed the tactic"
+
+def simplifyTacticCandidates (env : Environment) : IO Unit := do
+  for (source, expected) in [
+      ("by focus focus (skip; exact True.intro)", #["skip", "exact True.intro"]),
+      ("by skip; constructor <;> (skip; exact True.intro)",
+        #["skip", "constructor", "skip", "exact True.intro", "constructor <;> (skip; exact True.intro)"])] do
+    let proof ← IO.ofExcept (Parser.runParserCategory env `term source)
+    let candidates := leafTactics env proof #[Syntax.missing]
+    unless candidates[0]? == some Syntax.missing &&
+        (candidates.extract 1 candidates.size).map (stxText source) == expected do
+      throw <| IO.userError s!"wrong simplification candidates in {source}: {candidates.map (stxText source)}"
 
 def returnedLineEndings : IO Unit := do
   for (original, output, expected) in [
@@ -80,11 +136,12 @@ def repairDecisions (env : Environment) : IO Unit := do
   let header := "import Init\nnamespace Ω\ntheorem pair : True ∧ True := "
   let tailText := "\nend Ω\n"
   let source := header ++ "⟨sorry, sorry⟩" ++ tailText
-  let (p, decls, status) ← measure base {} source `Ω.pair
-  let some health := status | throw <| IO.userError "pair missing"
+  let p ← process base {} source
+  let decls ← collectDecls p
+  let some d := decls.find? (·.userName == `Ω.pair) | throw <| IO.userError "pair missing"
+  let health := declHealth p d
   unless health.sorries == 2 && health.errors == 0 && !health.clean do
     throw <| IO.userError s!"two holes: {repr health}"
-  let some d := findDecl decls `Ω.pair | throw <| IO.userError "pair disappeared"
   let state : RepairState := { content := p.content, p, decls }
   let start := (header ++ "⟨").utf8ByteSize
   let replaceFirst (text : String) : Edit := ⟨start, start + "sorry".utf8ByteSize, text⟩
@@ -92,13 +149,14 @@ def repairDecisions (env : Environment) : IO Unit := do
   let some accepted ← tryEdit state base {} d (replaceFirst "True.intro") better
     | throw <| IO.userError "repair of the first independent hole was discarded"
   unless accepted.content == header ++ "⟨True.intro, sorry⟩" ++ tailText do throw <| IO.userError "wrong edited source"
-  let some changed := findDecl accepted.decls `Ω.pair | throw <| IO.userError "edited declaration missing"
+  let some changed := accepted.decls.find? (·.userName == `Ω.pair) | throw <| IO.userError "edited declaration missing"
   unless (declHealth accepted.p changed).sorries == 1 do throw <| IO.userError "expected one remaining hole"
   for edit in [replaceFirst "sorry", replaceFirst "false", ⟨0, source.utf8ByteSize, "import Init\n"⟩] do
     if (← tryEdit state base {} d edit better).isSome then throw <| IO.userError s!"accepted edit: {repr edit}"
 
-  let (pending, ds, _) ← measure base {} (header ++ "by constructor" ++ tailText) `Ω.pair
-  let some openDecl := findDecl ds `Ω.pair | throw <| IO.userError "missing unfinished declaration"
+  let pending ← process base {} (header ++ "by constructor" ++ tailText)
+  let some openDecl := (← collectDecls pending).find? (·.userName == `Ω.pair)
+    | throw <| IO.userError "missing unfinished declaration"
   let blocks ← openGoalBlocks pending openDecl
   unless blocks.size == 1 && blocks[0]!.2 == 2 do throw <| IO.userError "expected a block with two open goals"
   unless (← openGoalBlocks p d).isEmpty do throw <| IO.userError "explicit holes were counted as open blocks"
@@ -110,8 +168,9 @@ def repairPasses (env : Environment) : IO Unit := do
     "theorem untouched : True := sorry\n"
   let p ← process base {} src
   let original : RepairState := { content := p.content, p, decls := ← collectDecls p }
+  let selected := original.select (original.decls.filter (·.userName != `untouched))
   let passes := #["apply_terminal_tactics", "remove_extraneous_tactics", "insert_sorries", "remove_unknown_options"]
-  let result ← runRepairs base {} original #[`extra, `openPair] passes #["skip", "trivial"]
+  let result ← runRepairs base {} selected passes #["skip", "trivial"]
   let expected := "import Init\ntheorem extra : True := by\n  trivial\n" ++
     "theorem openPair : True ∧ True := by constructor; all_goals trivial\ntheorem untouched : True := sorry\n"
   unless result.content == expected && result.tool.errors.isEmpty && !result.p.hasErrors do
@@ -119,8 +178,347 @@ def repairPasses (env : Environment) : IO Unit := do
   for (k, n) in result.stats do
     let count := if k == "remove_unknown_options" then 2 else if passes.contains k then 1 else 0
     unless n == count do throw <| IO.userError s!"{k}: expected {count}, got {n}"
-  let again ← runRepairs base {} {result with stats := repairs.map (·, 0)} #[`extra, `openPair] passes #["trivial"]
+  let again ← runRepairs base {} {result with stats := repairs.map (·, 0)} passes #["trivial"]
   unless again.content == expected && again.stats.all (·.2 == 0) do throw <| IO.userError "repeated repair changed a finished selection"
+
+def repairSelection (env : Environment) : IO Unit := do
+  let base := repairBase env
+  let header := "import Init\n"
+  let indices := ("indices", toJson #[1])
+  for (tool, body, options) in [
+      (repairProofs, "sorry", [("repairs", toJson #["apply_terminal_tactics"]), ("terminal_tactics", toJson #["trivial"])]),
+      (simplifyTheorems, "by\n  skip\n  trivial", [("simplifications", toJson #["remove_unused_tactics"])])] do
+    let decl := s!"theorem duplicate : True := {body}\n"
+    let result ← runProofTool tool base (header ++ decl ++ decl) (indices :: options)
+    let content ← IO.ofExcept (result.getObjValAs? String "content")
+    unless content.startsWith (header ++ decl) do
+      throw <| IO.userError s!"the first declaration changed when index 1 was selected: {content}"
+
+  let exampleSource := "example : True := sorry\n"
+  let source := header ++ "set_option eurekaUnknownExampleOption true\n" ++ exampleSource ++ exampleSource
+  let result ← runProofTool repairProofs base source [indices, ("theorems_only", toJson false),
+    ("repairs", toJson #["remove_unknown_options", "apply_terminal_tactics"]), ("terminal_tactics", toJson #["trivial"])]
+  let content ← IO.ofExcept (result.getObjValAs? String "content")
+  unless content == header ++ exampleSource ++ "example : True := by trivial\n" &&
+      (← passCount result "repair_stats" "remove_unknown_options") == 1 &&
+      (← passCount result "repair_stats" "apply_terminal_tactics") == 1 do
+    throw <| IO.userError s!"the selected example did not survive an earlier edit: {result}"
+
+def terminalRepairBoundaries (env : Environment) : IO Unit := do
+  let base := repairBase env
+  let run (source tactic expected reader : String) (count := 1) := do
+    let result ← runProofTool repairProofs base ("import Init\n" ++ source)
+      [("repairs", toJson #["apply_terminal_tactics"]), ("terminal_tactics", toJson #[tactic]),
+       ("theorems_only", toJson false)]
+    let repaired ← IO.ofExcept (result.getObjValAs? String "content")
+    unless (← IO.ofExcept (result.getObjValAs? Bool "okay")) && hasText repaired expected &&
+        (← passCount result "repair_stats" "apply_terminal_tactics") == count do
+      throw <| IO.userError s!"terminal repair lost a boundary: {result}"
+    let checked ← runProofTool check base (repaired ++ reader) [("theorems_only", toJson false)]
+    unless (← IO.ofExcept (checked.getObjValAs? Bool "okay")) &&
+        (← IO.ofExcept (checked.getObjValAs? (Array String) "failed_declarations")).isEmpty do
+      throw <| IO.userError s!"terminal repair changed the continuation: {checked}"
+
+  let tactic := "first\n| exact True.intro\n| trivial"
+  run ("theorem answer : True ∧ True := by\n  constructor\n  · sorry\n    done\n  · trivial\n")
+    tactic (s!"· (\n{tactic}\n)\n    done\n  · trivial") "example : True := answer.2\n"
+  run ("theorem answer : True := by\n  have h : True := by\n    skip -- keep this\n  exact h\n")
+    tactic (s!"skip -- keep this\n    (\n{tactic}\n)\n  exact h") "example : True := answer\n"
+  for body in ["constructor", "constructor\n  all_goals sorry"] do
+    run (s!"theorem answer : (True ∧ True) ∧ (True ∧ True) := by\n  {body}\n")
+      "constructor\nall_goals trivial" "all_goals (\nconstructor\nall_goals trivial\n)"
+      "example : True := answer.2.2\n"
+  run "def argument : Nat := Nat.add sorry 2\ndef preceding : Nat := sorry + 1\n"
+    "first | exact 7 | exact 8" "(by first | exact 7 | exact 8) + 1"
+    "example : argument = 9 ∧ preceding = 8 := ⟨rfl, rfl⟩\n" 2
+  run "def argument : Nat := Nat.add sorry 2\n" "exact 7 -- supply the first summand"
+    "exact 7 -- supply the first summand\n)) 2" "example : argument = 9 := rfl\n"
+  let literal := "\"first\nsecond\""
+  let statement := s!"{literal} = {literal}"
+  let tactic := s!"first\n| exact (rfl : {statement})\n| done"
+  run (s!"theorem answer : {statement} := by\n  have h : {statement} := by\n    sorry\n  exact h\n")
+    tactic tactic s!"example : {statement} := answer\n"
+
+def terminalRepairMacroProofs (env : Environment) : IO Unit := do
+  let base := repairBase env
+  let pass := "apply_terminal_tactics"
+  let repair (source : String) (fields : List (String × Json) := []) :=
+    runProofTool repairProofs base source
+      ([("repairs", toJson #[pass]), ("terminal_tactics", toJson #["rfl", "trivial"])] ++ fields)
+  let content (result : Json) := IO.ofExcept (result.getObjValAs? String "content")
+  let check (src : String) (failed : Array String) : IO Unit := do
+    let result ← runProofTool EurekaEngine.check base src []
+    unless (← IO.ofExcept (result.getObjValAs? Bool "okay")) &&
+        (← IO.ofExcept (result.getObjValAs? (Array String) "failed_declarations")) == failed do
+      throw <| IO.userError s!"macro proof repair changed the wrong declaration: {result}"
+
+  let proof := "import Init\nmacro \"prove \" n:ident \" from \" p:term : command =>\n" ++
+    "  `(theorem $n : True := $p)\n"
+  for (source, expected) in #[("prove claim from (by sorry)\n", "(by trivial)"),
+      ("prove claim from (by skip)\n", "(by skip; trivial)")] do
+    let result ← repair (proof ++ source) [("names", toJson #["claim"])]
+    let out ← content result
+    unless hasText out expected && (← passCount result "repair_stats" pass) == 1 do
+      throw <| IO.userError s!"terminal repair missed a written macro proof: {result}"
+    check (out ++ "example : True := claim\n") #[]
+
+  let pair := "import Init\nmacro \"pair \" a:ident b:ident \" from \" p:term \" and \" q:term : command =>\n" ++
+    "  `(section\n    theorem $a : True := $p\n    theorem $b : True := $q\n  end)\n"
+  let source := pair ++ "pair first second from sorry and sorry\n"
+  let second ← repair source [("indices", toJson #[(-1 : Int)])]
+  let out ← content second
+  unless hasText out "first second from sorry and by trivial" && (← passCount second "repair_stats" pass) == 1 do
+    throw <| IO.userError s!"declarations sharing a command position could not be distinguished: {second}"
+  check out #["first"]
+
+  let shared := "import Init\nmacro \"pair \" a:ident b:ident \" from \" p:term : command =>\n" ++
+    "  `(section\n    theorem $a : True := $p\n    theorem $b : True := by exact $p\n  end)\n" ++
+    "pair first second from sorry\n"
+  let kept ← repair shared [("names", toJson #["second"])]
+  let warnings ← IO.ofExcept (kept.getObjValAs? Msgs "tool_messages")
+  unless (← content kept) == shared && (← passCount kept "repair_stats" pass) == 0 &&
+      warnings.warnings.any (fun w => hasText w "cannot be edited for this selection") do
+    throw <| IO.userError s!"a shared argument was edited for an unselected proof: {kept}"
+  let both ← repair shared [("names", toJson #["first", "second"])]
+  unless (← passCount both "repair_stats" pass) == 1 do
+    throw <| IO.userError s!"a shared proof should be repaired once: {both}"
+  check (← content both) #[]
+
+  let changing := "import Init\nmacro \"signature \" name:ident \" from \" proof:term : command => do\n" ++
+    "  if proof.raw.getKind == `Lean.Parser.Term.sorry then\n" ++
+    "    `(theorem $name : True := $proof)\n" ++
+    "  else\n    `(theorem $name : True ∧ True := ⟨trivial, trivial⟩)\n" ++
+    "signature claim from sorry\n"
+  let unchanged ← repair changing [("names", toJson #["claim"])]
+  unless (← content unchanged) == changing && (← passCount unchanged "repair_stats" pass) == 0 do
+    throw <| IO.userError s!"terminal repair changed the generated statement: {unchanged}"
+
+def terminalRepairMixedGoals (env : Environment) : IO Unit := do
+  let base := repairBase env
+  let header := "import Init\ntheorem pairing (n : Nat) : True ∧ n = n := by\n  constructor\n"
+  let run (body : String) (tactics : Array String) :=
+    runProofTool repairProofs base (header ++ "  " ++ body ++ "\n")
+      [("repairs", toJson #["apply_terminal_tactics"]), ("terminal_tactics", toJson tactics)]
+  let tactics := #["first | skip | fail \"still open\"", "exact True.intro -- keep α", "rfl"]
+  for (body, scripts) in [("skip -- keep β", tactics), ("all_goals sorry", tactics),
+      ("all_goals exact sorry", #["unavailableTerminalTactic"] ++ tactics)] do
+    let result ← run body scripts
+    let output ← IO.ofExcept (result.getObjValAs? String "content")
+    let checked ← runProofTool check base (output ++ "example : (7 : Nat) = 7 := (pairing 7).2\n") []
+    unless (← IO.ofExcept (result.getObjValAs? Bool "okay")) &&
+        (← passCount result "repair_stats" "apply_terminal_tactics") == 1 &&
+        hasText output "exact True.intro -- keep α" &&
+        (!hasText body "keep β" || hasText output "skip -- keep β") &&
+        (← IO.ofExcept (checked.getObjValAs? Bool "okay")) do
+      throw <| IO.userError s!"could not combine terminal tactics at {body}: {result}"
+
+  let rejected ← run "skip" #["skip", "exact True.intro"]
+  unless !(← IO.ofExcept (rejected.getObjValAs? Bool "okay")) &&
+      (← passCount rejected "repair_stats" "apply_terminal_tactics") == 0 &&
+      (← IO.ofExcept (rejected.getObjValAs? String "content")) == header ++ "  skip\n" do
+    throw <| IO.userError s!"an incomplete combination changed the proof: {rejected}"
+
+def nestedOpenGoalRepairs (env : Environment) : IO Unit := do
+  let base := repairBase env
+  let run (source : String) (pass : String) (tactics := #["trivial"]) :=
+    runProofTool repairProofs base source
+      [("repairs", toJson #[pass]), ("terminal_tactics", toJson tactics)]
+  for (body, statement, sites) in [
+      ("by { constructor; }\n", "True ∧ True", 1),
+      ("by constructor; · skip -- retain α\n", "True ∧ True", 2),
+      ("by { constructor; · skip }\n", "True ∧ True", 2),
+      ("by constructor; · constructor\n", "(True ∧ True) ∧ True", 2),
+      ("by constructor; · constructor; · skip -- retain α\n", "(True ∧ True) ∧ True", 3),
+      ("by\n  constructor\n  · constructor\n    · skip -- retain α\n", "(True ∧ True) ∧ True", 3),
+      ("by\n  constructor\n  case left =>\n    skip -- retain α\n  case right => trivial\n",
+        "True ∧ True", 1),
+      ("by\n  constructor\n  next => skip\n  next => trivial\n", "True ∧ True", 1),
+      ("by\n  constructor\n  case left =>\n    constructor\n    case left => skip\n" ++
+        "    case right => skip -- retain α\n  case right => trivial\n", "(True ∧ True) ∧ True", 2),
+      ("by\n  cases true with\n  | false => skip\n  | true => trivial\n", "True", 1),
+      ("by\n  induction 0 with\n  | zero =>\n    skip -- retain α\n  | succ n ih => exact ih\n", "True", 1),
+      ("by\n  match true with\n  | false => skip -- retain α\n  | true => trivial\n", "True", 1),
+      ("by\n  constructor\n  all_goals exact (by { constructor; })\n",
+        "(True ∧ True) ∧ (True ∧ True)", 1)] do
+    let source := s!"import Init\ntheorem nested (α : Type) : {statement} := {body}"
+    let staged ← run source "insert_sorries"
+    let stagedSource ← IO.ofExcept (staged.getObjValAs? String "content")
+    unless (← IO.ofExcept (staged.getObjValAs? Bool "okay")) &&
+        (← passCount staged "repair_stats" "insert_sorries") == sites do
+      throw <| IO.userError s!"a placeholder escaped its tactic block: {staged}"
+    for input in [source, stagedSource] do
+      let closed ← run input "apply_terminal_tactics"
+      let output ← IO.ofExcept (closed.getObjValAs? String "content")
+      let checked ← process base {} output
+      let some proof := (checked.state.env.find? `nested).bind constValue?
+        | throw <| IO.userError output
+      unless (← IO.ofExcept (closed.getObjValAs? Bool "okay")) &&
+          (← passCount closed "repair_stats" "apply_terminal_tactics") == sites &&
+          !checked.hasErrors && !proof.hasSorry &&
+          (!hasText body "retain α" || hasText output "retain α") do
+        throw <| IO.userError s!"a terminal tactic escaped its block: {closed}"
+
+  let partialSource := "import Init\ntheorem partialProof (p : Prop) (hp : p) : False ∧ p := " ++
+    "by constructor; · skip\n"
+  let partialResult ← run partialSource "apply_terminal_tactics" #["exact hp"]
+  let partialOutput ← IO.ofExcept (partialResult.getObjValAs? String "content")
+  let diagnostics ← IO.ofExcept (partialResult.getObjValAs? Msgs "lean_messages")
+  unless !(← IO.ofExcept (partialResult.getObjValAs? Bool "okay")) &&
+      (← passCount partialResult "repair_stats" "apply_terminal_tactics") == 1 &&
+      diagnostics.errors.size == 1 && hasText diagnostics.errors[0]! "⊢ False" &&
+      hasText partialOutput "exact hp" do
+    throw <| IO.userError s!"the remaining inner goal blocked an independent repair: {partialResult}"
+
+def terminalRepairElaboratedHoles (env : Environment) : IO Unit := do
+  let base := repairBase env
+  let header := "import Init\ndef answer : Nat := "
+  let run (source : String) (tactics : Array String) :=
+    runProofTool repairProofs base source [("repairs", toJson #["apply_terminal_tactics"]),
+      ("terminal_tactics", toJson tactics), ("theorems_only", toJson false)]
+  for (condition, otherwise, count) in [
+      ("sorry", "3", 1), ("(by sorry)", "3", 1), ("sorry", "sorry", 2)] do
+    let source := s!"{header}if {condition} then 2 else {otherwise}\n"
+    let p ← process base {} source
+    let #[d] ← collectDecls p | throw <| IO.userError "expected the unfinished definition"
+    let health := declHealth p d
+    unless health.errors > 0 && health.sorries == count do
+      throw <| IO.userError s!"wrong hole count in {source}: {repr health}"
+    let repaired ← run source #["skip", "exact True", "exact 3"]
+    let output ← IO.ofExcept (repaired.getObjValAs? String "content")
+    let finalBranch := if otherwise == "sorry" then "(by exact 3)" else otherwise
+    unless (← IO.ofExcept (repaired.getObjValAs? Bool "okay")) &&
+        (← passCount repaired "repair_stats" "apply_terminal_tactics") == count &&
+        output == s!"{header}if (by exact True) then 2 else {finalBranch}\n" do
+      throw <| IO.userError s!"terminal repair could not finish the definition: {repaired}"
+    unless !(← process base {} (output ++ "example : answer = 2 := rfl\n")).hasErrors do
+      throw <| IO.userError "the repaired definition computes the wrong value"
+
+  let unreachable := header ++ "by\n  fail \"earlier diagnostic\"\n  sorry\n"
+  let p ← process base {} unreachable
+  let #[d] ← collectDecls p | throw <| IO.userError "expected the failing definition"
+  unless (declHealth p d).sorries == 0 do
+    throw <| IO.userError "counted a hole in a tactic that did not run"
+  let result ← run unreachable #["exact 3"]
+  unless (← IO.ofExcept (result.getObjValAs? String "content")) == unreachable &&
+      (← passCount result "repair_stats" "apply_terminal_tactics") == 0 do
+    throw <| IO.userError s!"edited an unreached hole: {result}"
+
+def nestedOptionRepairs (env : Environment) : IO Unit := do
+  let base := repairBase env
+  let broken := "set_option eurekaUnknownOuter true in"
+  let inner := "set_option eurekaUnknownInner true in"
+  let valid := "set_option maxRecDepth 256 in"
+  let repair (source : String) := runProofTool repairProofs base ("import Init\n" ++ source)
+    [("repairs", toJson #["remove_unknown_options"])]
+  for (source, expected) in [
+      (s!"{valid}\n{broken}\n{inner}\ntheorem result : True := trivial\n",
+        s!"{valid}\ntheorem result : True := trivial\n"),
+      (s!"theorem result : True := {broken} {valid} {inner} trivial\n",
+        s!"theorem result : True := {valid} trivial\n"),
+      (s!"theorem result : True := by\n  {broken}\n    {inner}\n      {valid}\n        trivial\n",
+        s!"theorem result : True := by\n  {valid}\n        trivial\n")] do
+    let repaired ← repair source
+    let content ← IO.ofExcept (repaired.getObjValAs? String "content")
+    unless content == "import Init\n" ++ expected && (← IO.ofExcept (repaired.getObjValAs? Bool "okay")) &&
+        (← passCount repaired "repair_stats" "remove_unknown_options") == 2 do
+      throw <| IO.userError s!"nested options were not removed in one pass: {repaired}"
+    let repeated ← repair expected
+    unless (← IO.ofExcept (repeated.getObjValAs? String "content")) == content &&
+        (← passCount repeated "repair_stats" "remove_unknown_options") == 0 do
+      throw <| IO.userError s!"repeating the repair changed the valid option: {repeated}"
+  let invalid ← repair s!"theorem result : False := {broken} {inner} exactNotHere\n"
+  let lean ← IO.ofExcept (invalid.getObjValAs? Msgs "lean_messages")
+  unless !(← IO.ofExcept (invalid.getObjValAs? Bool "okay")) && (← passCount invalid "repair_stats" "remove_unknown_options") == 2 &&
+      lean.errors.size == 1 && hasText lean.errors[0]! "exactNotHere" do
+    throw <| IO.userError s!"last repair lost a separate elaboration error: {invalid}"
+  let custom := s!"theorem untouched : True := by\n  {valid}\n    fail \"Unknown option `pretend`\"\n"
+  let untouched ← repair custom
+  unless !(← IO.ofExcept (untouched.getObjValAs? Bool "okay")) &&
+      (← IO.ofExcept (untouched.getObjValAs? String "content")) == "import Init\n" ++ custom &&
+      (← passCount untouched "repair_stats" "remove_unknown_options") == 0 do
+    throw <| IO.userError s!"a diagnostic inside the proof removed its valid option: {untouched}"
+
+private def commandLocalOptionRepairs (base : BaseEnv) : IO Unit := do
+  let header := "import Init\nset_option autoImplicit false\n"
+  let scope := "set_option autoImplicit /- keep α -/ "
+  let proofText := "theorem chosen (a : α) : a = a := rfl\n"
+  let neighbor := "set_option autoImplicit false in\ntheorem neighbor : True := trivial\n"
+  let repair (source : String) := runProofTool repairProofs base source
+    [("names", toJson #["chosen"]), ("repairs", toJson #["enable_autoImplicit"])]
+  for (outer, gap) in [
+      ("", "\n"), ("", " "), ("set_option autoImplicit false in\nopen Nat in\n", "\n")] do
+    let source := header ++ outer ++ scope ++ "false in" ++ gap ++ proofText ++ neighbor
+    let expected := header ++ outer ++ scope ++ "true in" ++ gap ++ proofText ++ neighbor
+    let row ← repair source
+    let content ← IO.ofExcept (row.getObjValAs? String "content")
+    unless content == expected && (← IO.ofExcept (row.getObjValAs? Bool "okay")) &&
+        (← passCount row "repair_stats" "enable_autoImplicit") == 1 do
+      throw <| IO.userError s!"did not repair the active option wrapper: {row}"
+    let repeated ← repair content
+    unless (← IO.ofExcept (repeated.getObjValAs? String "content")) == expected &&
+        (← passCount repeated "repair_stats" "enable_autoImplicit") == 0 do
+      throw <| IO.userError s!"reapplying the option repair changed the source: {repeated}"
+  let broken := header ++ scope ++ "false in\ntheorem chosen : True := by exact missingProof\n"
+  let row ← repair broken
+  unless (← IO.ofExcept (row.getObjValAs? String "content")) == broken &&
+      !(← IO.ofExcept (row.getObjValAs? Bool "okay")) &&
+      (← passCount row "repair_stats" "enable_autoImplicit") == 0 do
+    throw <| IO.userError s!"changed the option for an unrelated proof error: {row}"
+  let available ← (do
+    try
+      let _ ← getOptionDecl `backward.isDefEq.respectTransparency
+      pure true
+    catch _ => pure false : IO Bool)
+  let preamble := "import Init\ndef hidden : Nat := 7\n" ++
+    "opaque marked {n : Nat} (k : Nat) : Nat := n + k\n" ++
+    "theorem strip (n : Nat) : @marked 7 n + 0 = @marked 7 n := Nat.add_zero _\n" ++
+    "set_option backward.isDefEq.respectTransparency "
+  let lemmaText := " in\ntheorem chosen : @marked hidden 1 + 0 = @marked hidden 1 := by\n  rw [strip]\n"
+  let source := preamble ++ "true" ++ lemmaText
+  let expected := if available then preamble ++ "false" ++ lemmaText else source
+  let row ← runProofTool repairProofs base source
+    [("names", toJson #["chosen"]), ("repairs", toJson #["relax_defeq_transparency"])]
+  unless (← IO.ofExcept (row.getObjValAs? String "content")) == expected &&
+      (← IO.ofExcept (row.getObjValAs? Bool "okay")) == available &&
+      (← passCount row "repair_stats" "relax_defeq_transparency") == (if available then 1 else 0) do
+    throw <| IO.userError s!"incorrect result for the command-local transparency option: {row}"
+
+def selectedOptionRepairs (env : Environment) : IO Unit := do
+  let base := repairBase env
+  commandLocalOptionRepairs base
+  let repair (source : String) (selector : String × Json) := runProofTool repairProofs base source
+    [selector, ("theorems_only", toJson false), ("repairs", toJson #["remove_unknown_options"])]
+  let header := "import Init\n"
+  let fileOption := "set_option eurekaUnknownFile true\n"
+  let shared := "set_option eurekaUnknownCommand true in\n"
+  let unknown := "set_option eurekaUnknownLocal true in"
+  let other := "set_option eurekaUnknownNeighbor true in"
+  let otherCommand := "set_option eurekaUnknownNeighborWrapper true in\n"
+  for (source, first, finished, count, remaining, reader) in [
+      (header ++ fileOption ++ shared ++
+        s!"theorem chosen : True := by\n  {unknown}\n    trivial\n" ++
+        otherCommand ++ s!"theorem neighbor : True := {other} trivial\n",
+        header ++ "theorem chosen : True := by\n  trivial\n" ++ otherCommand ++
+        s!"theorem neighbor : True := {other} trivial\n",
+        header ++ "theorem chosen : True := by\n  trivial\ntheorem neighbor : True := trivial\n",
+        3, 2, "example : True ∧ True := ⟨chosen, neighbor⟩\n"),
+      (header ++ shared ++
+        s!"mutual\n  def chosen : Nat := {unknown} 7\n  def neighbor : Nat := {other} 9\nend\n",
+        header ++ s!"mutual\n  def chosen : Nat := 7\n  def neighbor : Nat := {other} 9\nend\n",
+        header ++ "mutual\n  def chosen : Nat := 7\n  def neighbor : Nat := 9\nend\n",
+        2, 1, "example : chosen + neighbor = 16 := rfl\n")] do
+    let staged ← repair source ("names", toJson #["chosen"])
+    let output ← IO.ofExcept (staged.getObjValAs? String "content")
+    let diagnostics ← IO.ofExcept (staged.getObjValAs? Msgs "lean_messages")
+    unless output == first && (← passCount staged "repair_stats" "remove_unknown_options") == count &&
+        !diagnostics.errors.isEmpty && diagnostics.errors.all (hasText · "eurekaUnknownNeighbor") do
+      throw <| IO.userError s!"an option repair changed an unselected declaration: {staged}"
+    let complete ← repair output ("indices", toJson #[1])
+    let result ← IO.ofExcept (complete.getObjValAs? String "content")
+    unless result == finished && (← IO.ofExcept (complete.getObjValAs? Bool "okay")) &&
+        (← passCount complete "repair_stats" "remove_unknown_options") == remaining &&
+        !(← process base {} (result ++ reader)).hasErrors do
+      throw <| IO.userError s!"the remaining option could not be repaired independently: {complete}"
 
 def simplifyBinders (env : Environment) : IO Unit := do
   let base := repairBase env
@@ -138,6 +536,39 @@ def simplifyBinders (env : Environment) : IO Unit := do
     let some value := (compiled.state.env.find? `useIt).bind constValue? | throw <| IO.userError "caller missing"
     unless text == expected && count == 2 && !value.hasSorry && compiled.hasErrors == expectedErrors do
       throw <| IO.userError s!"unexpected simplification: {r}"
+
+def simplifyAlternatives (env : Environment) : IO Unit := do
+  let base := repairBase env
+  let simplify (src pass : String) (opts : List (String × Json) := []) := runProofTool simplifyTheorems base src
+    (("simplifications", toJson #[pass]) :: opts)
+  let proof := "import Init\ntheorem t : True := by\n  first | trivial | exact True.intro\n"
+  let result ← simplify proof "remove_unused_tactics"
+  let text ← IO.ofExcept (result.getObjValAs? String "content")
+  unless text == proof && (← passCount result "simplification_stats" "remove_unused_tactics") == 0 &&
+      !(← process base {} (text ++ "example : True := t\n")).hasErrors do
+    throw <| IO.userError s!"simplification left an incomplete alternative: {result}"
+
+  let defs := [("theorems_only", toJson false)]
+  let needed := "def answer : Nat := by\n  have h : Nat := 7\n  first | exact h | exact 2\n"
+  let spare := "def spare : Nat := by\n  have unused : Nat := 99\n  exact 5\n"
+  let original := "import Init\n" ++ needed ++ spare
+  let expected := "import Init\n" ++ needed ++ "def spare : Nat := by\n  exact 5\n"
+  let witness := "example : answer = 7 ∧ spare = 5 := ⟨rfl, rfl⟩\n"
+  for tailText in ["", "#check missingBeforeSimplification\n"] do
+    let simplified ← simplify (original ++ tailText) "remove_unused_haves" defs
+    unless (← IO.ofExcept (simplified.getObjValAs? String "content")) == expected ++ tailText &&
+        (← passCount simplified "simplification_stats" "remove_unused_haves") == 1 &&
+        !(← process base {} (expected ++ witness)).hasErrors do
+      throw <| IO.userError s!"simplification changed a definition or skipped a safe deletion: {simplified}"
+
+  let named := "import Init\nset_option linter.unusedVariables true\ndef keep (left stable : Nat) := 7\n"
+  let caller := "def useIt : Nat := by first | exact keep 0 (stable := 2) | exact 3\n"
+  let renamed ← simplify (named ++ caller) "rename_unused_vars" (("names", toJson #["keep"]) :: defs)
+  let text ← IO.ofExcept (renamed.getObjValAs? String "content")
+  unless text == named.replace "left stable" "_ stable" ++ caller &&
+      (← passCount renamed "simplification_stats" "rename_unused_vars") == 1 &&
+      !(← process base {} (text ++ "example : useIt = 7 := rfl\n")).hasErrors do
+    throw <| IO.userError s!"renaming a binder changed a caller's value: {renamed}"
 
 def suggestedProofEdits (env : Environment) : IO Unit := do
   let base := repairBase env
@@ -189,6 +620,246 @@ def simplifySelectedProofs (env : Environment) : IO Unit := do
     unless text == expected && (← passCount result "simplification_stats" "remove_unused_haves") == 1 &&
         (← passCount result "simplification_stats" "apply_linter_hints") == (if emitsHints then 2 else 0) do
       throw <| IO.userError s!"unexpected simplification of the nested proof: {result}"
+
+def insertWrittenMacroPlaceholders (env : Environment) : IO Unit := do
+  let base := repairBase env
+  let pass := "insert_sorries"
+  let run (source : String) (selection : List (String × Json)) :=
+    runProofTool repairProofs base source (("repairs", toJson #[pass]) :: selection)
+  let content (row : Json) := IO.ofExcept (row.getObjValAs? String "content")
+  let macroHeader := "import Init\nmacro \"prove \" n:ident \" from \" p:term : command =>\n" ++
+    "  `(theorem $n : True := $p)\n"
+  let sibling := "prove spare from (by trivial)\n"
+  let source := macroHeader ++ "prove chosen from (by skip)\n" ++ sibling
+  let expected := macroHeader ++ "prove chosen from (by skip; sorry)\n" ++ sibling
+  for selection in [[], [("names", toJson #["chosen"])], [("indices", toJson #[(-2 : Int)])]] do
+    let row ← run source selection
+    let output ← content row
+    let checked ← runProofTool check base output []
+    unless output == expected && (← passCount row "repair_stats" pass) == 1 &&
+        (← IO.ofExcept (checked.getObjValAs? Bool "okay")) &&
+        (← IO.ofExcept (checked.getObjValAs? (Array String) "failed_declarations")) == #["chosen"] do
+      throw <| IO.userError s!"no placeholder was inserted in the chosen macro proof: {row}"
+    let again ← run output selection
+    unless (← content again) == output && (← passCount again "repair_stats" pass) == 0 do
+      throw <| IO.userError s!"a second insertion changed the macro proof: {again}"
+    let finished ← runProofTool repairProofs base output [("repairs", toJson #["apply_terminal_tactics"]),
+      ("terminal_tactics", toJson #["trivial"])]
+    let verified ← runProofTool verifyProof base ((← content finished) ++ "example : True ∧ True := ⟨chosen, spare⟩\n")
+      [("formal_statement", toJson expected)]
+    unless (← IO.ofExcept (verified.getObjValAs? Bool "okay")) do
+      throw <| IO.userError s!"the generated placeholder could not be completed: {verified}"
+
+  let pair := "import Init\nmacro \"pair \" n:ident m:ident \" from \" p:term : command =>\n" ++
+    "  `(section\n    theorem $n : True := $p\n    theorem $m : True := $p\n  end)\n"
+  let shared := pair ++ "pair chosen spare from (by skip)\n"
+  let kept ← run shared [("names", toJson #["chosen"])]
+  unless (← content kept) == shared && (← passCount kept "repair_stats" pass) == 0 do
+    throw <| IO.userError s!"the repair added a placeholder to a shared macro argument: {kept}"
+
+  let multiple := macroHeader.replace "$n : True" "$n : True ∧ True" ++ "prove chosen from (by constructor)\n"
+  let staged ← run multiple []
+  let output ← content staged
+  unless hasText output "(by constructor; all_goals sorry)" &&
+      (← IO.ofExcept (staged.getObjValAs? Bool "okay")) && (← passCount staged "repair_stats" pass) == 1 do
+    throw <| IO.userError s!"the repair lost one of the open goals in the macro proof: {staged}"
+
+  let changing := "import Init\npartial def containsSorry : Lean.Syntax → Bool\n" ++
+    "  | .atom _ \"sorry\" => true\n  | .node _ _ children => children.any containsSorry\n  | _ => false\n" ++
+    "macro \"changes \" n:ident \" from \" p:term : command => do\n" ++
+    "  if containsSorry p.raw then\n    `(theorem $n : True ∧ True := ⟨trivial, trivial⟩)\n" ++
+    "  else\n    `(theorem $n : True := $p)\nchanges chosen from (by skip)\n"
+  let rejected ← run changing []
+  unless (← content rejected) == changing && (← passCount rejected "repair_stats" pass) == 0 do
+    throw <| IO.userError s!"the repair changed the theorem's signature: {rejected}"
+
+def removeExtraneousMacroTactics (env : Environment) : IO Unit := do
+  let base := repairBase env
+  let pass := "remove_extraneous_tactics"
+  let run (source : String) (selection : List (String × Json)) := do
+    let row ← runProofTool repairProofs base source (("repairs", toJson #[pass]) :: selection)
+    let output ← IO.ofExcept (row.getObjValAs? String "content")
+    let okay ← IO.ofExcept (row.getObjValAs? Bool "okay")
+    return (output, okay, ← passCount row "repair_stats" pass)
+  let macroHeader := "import Init\nmacro \"prove \" n:ident \" from \" p:term : command =>\n" ++
+    "  `(theorem $n : True := $p)\n"
+  let selected := "prove chosen from (by trivial; exact True.intro)\n"
+  let sibling := "prove spare from (by trivial)\n"
+  let source := macroHeader ++ selected ++ sibling
+  let corrected := macroHeader ++ "prove chosen from (by trivial)\n" ++ sibling
+  for selection in [[], [("names", toJson #["chosen"])], [("indices", toJson #[(-2 : Int)])]] do
+    let (output, okay, count) ← run source selection
+    let checked ← process base {} (output ++ "example : True ∧ True := ⟨chosen, spare⟩\n")
+    unless output == corrected && okay && count == 1 && !checked.hasErrors do
+      throw <| IO.userError s!"the generated tactic repair missed its target: {output}"
+    let (again, okay, count) ← run output selection
+    unless again == output && okay && count == 0 do
+      throw <| IO.userError s!"the generated tactic repair was not idempotent: {again}"
+
+  let pair := "import Init\nmacro \"pair \" n:ident m:ident \" from \" p:term \" and \" q:term : command =>\n" ++
+    "  `(section\n    theorem $n : True := $p\n    theorem $m : True := $q\n  end)\n"
+  let bad := "(by trivial; exact True.intro)"
+  let both := pair ++ s!"pair first second from {bad} and {bad}\n"
+  let (output, okay, count) ← run both [("indices", toJson #[(-1 : Int)])]
+  unless output == pair ++ s!"pair first second from {bad} and (by trivial)\n" && !okay && count == 1 do
+    throw <| IO.userError s!"the repair touched another proof in the same invocation: {output}"
+  let (output, okay, count) ← run output [("names", toJson #["first"])]
+  unless output == pair ++ "pair first second from (by trivial) and (by trivial)\n" && okay && count == 1 do
+    throw <| IO.userError s!"the remaining macro proof could not be repaired: {output}"
+
+  let shared := "import Init\nmacro \"pair \" n:ident m:ident \" from \" p:term : command =>\n" ++
+    "  `(section\n    theorem $n : True := $p\n    theorem $m : True := $p\n  end)\n" ++
+    s!"pair first second from {bad}\n"
+  let (output, okay, count) ← run shared [("names", toJson #["first"])]
+  unless output == shared && !okay && count == 0 do
+    throw <| IO.userError s!"the repair changed a shared macro argument: {output}"
+
+  let changing := "import Init\npartial def containsExact : Lean.Syntax → Bool\n" ++
+    "  | .atom _ \"exact\" => true\n  | .node _ _ children => children.any containsExact\n  | _ => false\n" ++
+    "macro \"changes \" n:ident \" from \" p:term : command => do\n" ++
+    "  if containsExact p.raw then\n    `(theorem $n : True := $p)\n" ++
+    "  else\n    `(theorem $n : True ∧ True := ⟨trivial, trivial⟩)\n" ++
+    s!"changes chosen from {bad}\n"
+  let (output, okay, count) ← run changing []
+  unless output == changing && !okay && count == 0 do
+    throw <| IO.userError s!"the repair changed a generated theorem's statement: {output}"
+
+def simplifyGeneratedProofs (env : Environment) : IO Unit := do
+  let base := repairBase env
+  let run (content : String) (pass : String) (selection : List (String × Json)) := do
+    let r ← runProofTool simplifyTheorems base content (("simplifications", toJson #[pass]) :: selection)
+    let output ← IO.ofExcept (r.getObjValAs? String "content")
+    return (output, ← passCount r "simplification_stats" pass)
+  let header := "import Init\nnamespace MacroSimplify\n" ++
+    "macro \"proof_for \" n:ident \" from \" p:term : command =>\n" ++
+    "  `(theorem $n : True := $p)\n"
+  let first := "proof_for first from by\n  have spare : True := True.intro\n  exact True.intro\n"
+  let second := "proof_for second from by\n  have unused : True := trivial\n  exact True.intro\n"
+  let source := header ++ first ++ second ++ "end MacroSimplify\n"
+  let simplifyFirst := first.replace "  have spare : True := True.intro\n" ""
+  let simplifySecond := second.replace "  have unused : True := trivial\n" ""
+  let consumer := "example : True ∧ True := ⟨MacroSimplify.first, MacroSimplify.second⟩\n"
+  for (selection, expected, count) in [
+      ([], header ++ simplifyFirst ++ simplifySecond, 2),
+      ([("names", toJson #["MacroSimplify.second"])], header ++ first ++ simplifySecond, 1),
+      ([("indices", toJson #[(-1 : Int)])], header ++ first ++ simplifySecond, 1)] do
+    let (output, actual) ← run source "remove_unused_haves" selection
+    let (again, repeated) ← run output "remove_unused_haves" selection
+    unless output == expected ++ "end MacroSimplify\n" && actual == count && output == again && repeated == 0 &&
+        !(← process base {} (output ++ consumer)).hasErrors do
+      throw <| IO.userError s!"generated simplification missed its selection or changed a sibling: {output}"
+
+  let pair := "import Init\nmacro \"pair \" n:ident m:ident \" from \" p:term \" and \" q:term : command =>\n" ++
+    "  `(section\n    theorem $n : True := $p\n    theorem $m : True := $q\n  end)\n"
+  let left := "(by skip; exact True.intro)"
+  let right := "(by skip; trivial)"
+  let source := pair ++ s!"pair first second from {left} and {right}\n"
+  let (output, count) ← run source "remove_unused_tactics" [("indices", toJson #[(-1 : Int)])]
+  unless output == pair ++ s!"pair first second from {left} and (by trivial)\n" && count == 1 &&
+      !(← process base {} (output ++ "example : True ∧ True := ⟨first, second⟩\n")).hasErrors do
+    throw <| IO.userError s!"generated simplification did not distinguish two arguments: {output}"
+
+  let shared := "import Init\nmacro \"pair \" n:ident m:ident \" from \" p:term : command =>\n" ++
+    "  `(section\n    theorem $n : True := $p\n    theorem $m : True := $p\n  end)\n"
+  let source := shared ++ s!"pair first second from {left}\n"
+  let (output, count) ← run source "remove_unused_tactics" [("names", toJson #["first"])]
+  unless output == source && count == 0 && !(← process base {} output).hasErrors do
+    throw <| IO.userError s!"generated simplification changed a shared argument: {output}"
+
+  let sensitive := "import Init\npartial def containsHave : Lean.Syntax → Bool\n" ++
+    "  | .atom _ \"have\" => true\n  | .node _ _ children => children.any containsHave\n  | _ => false\n" ++
+    "macro \"context_proof \" n:ident m:ident \" from \" p:term : command => do\n" ++
+    "  if containsHave p.raw then\n" ++
+    "    `(theorem $n : True := $p)\n  else\n" ++
+    "    `(section\n      theorem $n : True := $p\n      theorem $m : True := trivial\n    end)\n" ++
+    "context_proof answer extra from (by have spare : True := trivial; exact True.intro)\n"
+  let (output, count) ← run sensitive "remove_unused_haves" []
+  let checked ← process base {} output
+  unless output == sensitive && count == 0 && !checked.hasErrors && !checked.state.env.contains `extra do
+    throw <| IO.userError s!"a simplification changed the declarations emitted by a macro: {output}\n{(← checked.leanMessages).errors}"
+
+def simplifyLinterHintTrivia (env : Environment) : IO Unit := do
+  unless (← getOptionDecls).contains `linter.unusedSimpArgs do return
+  let base := repairBase env
+  let header := "import Init\nset_option linter.unusedSimpArgs true\nnamespace Ω\n" ++
+    "theorem arithmetic (n m : Nat) : (n + 0, 0 + m) = (n, m) := by\n  "
+  let footer := "\nend Ω\n"
+  let reader := "example : (2 + 0, 0 + 3) = (2, 3) := Ω.arithmetic 2 3\n"
+  let simplify (src : String) := runProofTool simplifyTheorems base src
+    [("simplifications", toJson #["apply_linter_hints"])]
+  for (tactic, expected) in [
+      ("simp only [Nat.mul_one /- α, /- nested -/ -/, Nat.add_zero, Nat.zero_add]",
+        "simp only [ /- α, /- nested -/ -/ Nat.add_zero, Nat.zero_add]"),
+      ("simp only [Nat.add_zero, Nat.mul_one -- β, stays\n    , Nat.zero_add]",
+        "simp only [Nat.add_zero,  -- β, stays\n     Nat.zero_add]"),
+      ("simp only [Nat.add_zero, Nat.zero_add, /- γ -/ Nat.mul_one]",
+        "simp only [Nat.add_zero, Nat.zero_add /- γ -/ ]"),
+      ("simp [Nat.mul_one /- δ -/]", "simp [ /- δ -/]")] do
+    let result ← simplify (header ++ tactic ++ footer)
+    let text ← IO.ofExcept (result.getObjValAs? String "content")
+    let count ← passCount result "simplification_stats" "apply_linter_hints"
+    unless text == header ++ expected ++ footer && count == 1 do
+      throw <| IO.userError s!"the simp hint lost trivia or missed its target: {result}"
+    let compiled ← process base {} (text ++ reader)
+    unless !compiled.hasErrors do
+      throw <| IO.userError s!"the simplified proof did not compile: {(← compiled.leanMessages).errors}"
+    let repeated ← simplify text
+    unless (← IO.ofExcept (repeated.getObjValAs? String "content")) == text &&
+        (← passCount repeated "simplification_stats" "apply_linter_hints") == 0 do
+      throw <| IO.userError "simp argument simplification was not idempotent"
+
+def kernelTacticRepairs (env : Environment) : IO Unit := do
+  let base := repairBase env
+  let pass := "replace_unsafe_tactics"
+  let repair (source : String) (names : Array String) :=
+    runProofTool repairProofs base source [("repairs", toJson #[pass]), ("names", toJson names)]
+  let unavailable := "opaque locked : Nat := 4\n" ++
+    "theorem requiresEvaluation : locked = 4 := by native_decide\n"
+  let source := "import Init\nnamespace Ω\n" ++ unavailable ++
+    "macro \"claim \" name:ident \" from \" proof:term : command =>\n" ++
+    "  `(theorem $name : 2 + 2 = 4 := $proof)\n" ++
+    "claim reducible from (by native_decide)\nend Ω\n"
+  let expected := source.replace "claim reducible from (by native_decide)" "claim reducible from (by decide +kernel)"
+  let result ← repair source #["Ω.requiresEvaluation", "Ω.reducible"]
+  let diagnostic := "replace_unsafe_tactics: native_decide at line 4 in 'Ω.requiresEvaluation' could not be replaced by decide +kernel"
+  let messages ← IO.ofExcept (result.getObjValAs? Msgs "tool_messages")
+  let lean ← IO.ofExcept (result.getObjValAs? Msgs "lean_messages")
+  unless (← IO.ofExcept (result.getObjValAs? String "content")) == expected &&
+      !(← IO.ofExcept (result.getObjValAs? Bool "okay")) &&
+      (← passCount result "repair_stats" pass) == 1 && messages.errors == #[diagnostic] && lean.errors.isEmpty do
+    throw <| IO.userError s!"a refused kernel replacement changed the proof or prevented a later repair: {result}"
+  let repairedProof := expected.replace unavailable ""
+  let verified ← runProofTool verifyProof base (repairedProof ++ "example : 2 + 2 = 4 := Ω.reducible\n")
+    [("formal_statement", toJson "import Init\nnamespace Ω\ntheorem reducible : 2 + 2 = 4 := sorry\nend Ω\n")]
+  unless (← IO.ofExcept (verified.getObjValAs? Bool "okay")) do
+    throw <| IO.userError s!"the rewritten theorem failed kernel verification: {verified}"
+
+  let shared := "import Init\nmacro \"pair \" left:ident right:ident \" from \" proof:term : command =>\n" ++
+    "  `(section\n    theorem $left : 2 + 2 = 4 := $proof\n    theorem $right : 2 + 2 = 4 := $proof\n  end)\n" ++
+    "pair chosen neighbor from (by native_decide)\n"
+  let result ← repair shared #["chosen"]
+  let messages ← IO.ofExcept (result.getObjValAs? Msgs "tool_messages")
+  unless (← IO.ofExcept (result.getObjValAs? String "content")) == shared &&
+      !(← IO.ofExcept (result.getObjValAs? Bool "okay")) && (← passCount result "repair_stats" pass) == 0 &&
+      messages.errors.size == 1 && hasText messages.errors[0]! "'chosen' could not be replaced" do
+    throw <| IO.userError s!"changed a proof shared with an unselected declaration: {result}"
+  let repaired ← repair shared #["chosen", "neighbor"]
+  unless (← IO.ofExcept (repaired.getObjValAs? String "content")) == shared.replace "native_decide" "decide +kernel" &&
+      (← IO.ofExcept (repaired.getObjValAs? Bool "okay")) && (← passCount repaired "repair_stats" pass) == 1 do
+    throw <| IO.userError s!"the jointly selected proof should be repaired exactly once: {repaired}"
+
+  let sensitive := "import Init\npartial def usesNative : Lean.Syntax → Bool\n" ++
+    "  | .node _ kind children => kind.toString.endsWith \"nativeDecide\" || children.any usesNative\n" ++
+    "  | _ => false\nmacro \"vary \" name:ident \" from \" proof:term : command => do\n" ++
+    "  if usesNative proof.raw then\n    `(theorem $name : 2 + 2 = 4 := $proof)\n" ++
+    "  else\n    `(theorem $name : 1 + 1 = 2 := $proof)\nvary claim from (by native_decide)\n"
+  let alternative := sensitive.replace "(by native_decide)" "(by decide +kernel)"
+  unless !(← process base {} alternative).hasErrors do
+    throw <| IO.userError "the changed statement must still compile"
+  let guarded ← repair sensitive #["claim"]
+  unless (← IO.ofExcept (guarded.getObjValAs? String "content")) == sensitive &&
+      !(← IO.ofExcept (guarded.getObjValAs? Bool "okay")) && (← passCount guarded "repair_stats" pass) == 0 do
+    throw <| IO.userError s!"a kernel tactic repair changed the emitted statement: {guarded}"
 
 def scopedProofRepairs (env : Environment) : IO Unit := do
   let base := repairBase env
