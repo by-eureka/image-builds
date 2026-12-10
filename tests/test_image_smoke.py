@@ -187,9 +187,10 @@ class EngineSmoke(unittest.TestCase):
             self.assertIn("have h : (have P := True; P) := trivial", erase["args"]["content"])
             self.assertIn("have localCount := (2 : Nat)", lift["args"]["content"])
             self.assertEqual(cached_mutual, {"id": "cached-mutual", "tool": "have2sorry",
-                                             "args": {"content": explicit_mutual["args"]["content"], "ignore_imports": True}})
+                                             "args": {**explicit_mutual["args"], "ignore_imports": True}})
             self.assertEqual((explicit_mutual["id"], explicit_mutual["tool"]), ("explicit-mutual", "have2sorry"))
             self.assertIs(explicit_mutual["args"]["ignore_imports"], False)
+            self.assertEqual(explicit_mutual["args"]["delab_options"], {"pp.notation": False})
             mutual_source = explicit_mutual["args"]["content"]
             self.assertIn("mutual\n  theorem eureka_smoke_nat", mutual_source)
             self.assertIn("    have value := n\n", mutual_source)

@@ -61,14 +61,15 @@ def verify_engine(command, imports, name, timeout):
               '    have value := b\n    rfl\nend')
     erased_mutual = mutual.replace('have value := n', 'have value : Nat := sorry').replace(
         'have value := b', 'have value : Bool := sorry') + '\n'
+    mutual_args = {'content': mutual, 'delab_options': {'pp.notation': False}}
     data = (f'{imports}\ntheorem eureka_smoke_local_value : True := by\n'
             '  have localCount := (2 : Nat)\n  trivial')
     bad_input = {'id': 'fractional', 'tool': 'check', 'args': {'content': complete, 'verbosity': 1.5}}
     requests = [bad_input, *({'id': key, 'tool': tool, 'args': args} for key, tool, args, _, _ in cases)]
     requests.extend([
         {'id': 'erase', 'tool': 'have2sorry', 'args': {'content': typed}},
-        {'id': 'cached-mutual', 'tool': 'have2sorry', 'args': {'content': mutual, 'ignore_imports': True}},
-        {'id': 'explicit-mutual', 'tool': 'have2sorry', 'args': {'content': mutual, 'ignore_imports': False}},
+        {'id': 'cached-mutual', 'tool': 'have2sorry', 'args': {**mutual_args, 'ignore_imports': True}},
+        {'id': 'explicit-mutual', 'tool': 'have2sorry', 'args': {**mutual_args, 'ignore_imports': False}},
         {'id': 'lift', 'tool': 'have2lemma', 'args': {'content': data, 'reconstruct_callsite': True}},
     ])
     transcript = ''.join(json.dumps(request) + '\n' for request in requests)
