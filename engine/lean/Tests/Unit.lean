@@ -33,6 +33,7 @@ private def runTransformTests (env : Lean.Environment) : IO Unit := do
   run_test Tests.eraseLocalProofs env
   run_test Tests.eraseInferredHaveTypes env
   run_test Tests.eraseManyInferredHaves env
+  run_test Tests.eraseHaveRepeatedAcrossGoals env
   run_test Tests.eraseInferredHaveCancellation env
   run_test Tests.eraseHaveSelection env
   run_test Tests.eraseWrittenMacroHaves env
