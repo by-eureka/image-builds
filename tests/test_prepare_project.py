@@ -7,6 +7,7 @@ import runpy
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -21,12 +22,14 @@ class PrepareProject(unittest.TestCase):
         self.enterContext(chdir(self.root))
         self.commands = []
         self.probes = []
-        self.cache_fails = False
+        self.cache_failures = []
+        self.cache_delays = []
         self.probe_errors = []
 
     def execute(self, command, **options):
         self.commands.append((command, Path.cwd(), options.get("env", {})))
-        if command == ["lake", "exe", "cache", "get"] and self.cache_fails:
+        if self.cache_failures and command == self.cache_failures[0]:
+            self.cache_failures.pop(0)
             raise subprocess.CalledProcessError(1, command)
         if command == ["lake", "env", "printenv", "LEAN_PATH"]:
             return subprocess.CompletedProcess(command, 0, "/project/lib:/project/vendor\n", "")
@@ -37,7 +40,8 @@ class PrepareProject(unittest.TestCase):
         return subprocess.CompletedProcess(command, 0, "", "")
 
     def prepare(self, *args):
-        with patch.object(sys, "argv", [str(SCRIPT), "--lean-version", VERSION, *args]), patch.object(subprocess, "run", self.execute):
+        with (patch.object(sys, "argv", [str(SCRIPT), "--lean-version", VERSION, *args]),
+              patch.object(subprocess, "run", self.execute), patch.object(time, "sleep", self.cache_delays.append)):
             with chdir(self.root), redirect_stdout(io.StringIO()):
                 runpy.run_path(str(SCRIPT), run_name="__main__")
 
@@ -50,7 +54,7 @@ class PrepareProject(unittest.TestCase):
     def test_pinned_mathlib_records_the_worker_environment_and_recovers_from_cache_failure(self):
         self.write(".lake/packages/mathlib/lean-toolchain", TOOLCHAIN)
         cached_binary = self.write(".lake/packages/mathlib/.lake/build/bin/cache-tool", "disposable")
-        self.cache_fails = True
+        self.cache_failures = [["lake", "exe", "cache", "get"]]
         self.prepare("--mathlib-rev", "fixture-rev", "--build-env", "CI=1 OPTION=x=y")
         self.assertEqual((self.root / "lean-toolchain").read_text(), TOOLCHAIN + "\n")
         self.assertIn('rev = "fixture-rev"', (self.root / "lakefile.toml").read_text())
@@ -60,8 +64,35 @@ class PrepareProject(unittest.TestCase):
         self.assertFalse(cached_binary.exists())
         commands = [cmd for cmd, _, _ in self.commands]
         self.assertEqual(commands[:3], [["lake", "update"], ["lake", "exe", "cache", "get"], ["lake", "cache", "get"]])
+        self.assertEqual(self.commands[0][2]["MATHLIB_NO_CACHE_ON_UPDATE"], "1")
         self.assertEqual(self.commands[2][2]["OPTION"], "x=y")
+        self.assertEqual(self.cache_delays, [])
         self.assertFalse(any(cmd[:2] == ["lake", "build"] for cmd in commands))
+
+    def test_partial_cache_retries_in_place_without_updating_lake_again(self):
+        self.write(".lake/packages/mathlib/lean-toolchain", TOOLCHAIN)
+        commands = [["lake", "exe", "cache", "get"], ["lake", "cache", "get"]]
+        self.cache_failures = commands.copy()
+        self.prepare("--mathlib-rev", "fixture-rev")
+        self.assertEqual([(command, cwd) for command, cwd, _ in self.commands[:4]], [
+            (["lake", "update"], self.root),
+            (commands[0], self.root),
+            (commands[1], self.root),
+            (commands[0], self.root),
+        ])
+        self.assertEqual(self.cache_delays, [2])
+        self.assertTrue((self.root / ".engine-lean-path").is_file())
+
+    def test_persistent_cache_failure_stops_after_one_retry(self):
+        self.write(".lake/packages/mathlib/lean-toolchain", TOOLCHAIN)
+        commands = [["lake", "exe", "cache", "get"], ["lake", "cache", "get"]]
+        self.cache_failures = commands * 2
+        with self.assertRaises(subprocess.CalledProcessError) as failed:
+            self.prepare("--mathlib-rev", "fixture-rev")
+        self.assertEqual(failed.exception.cmd, commands[-1])
+        self.assertEqual([command for command, _, _ in self.commands], [["lake", "update"], *commands, *commands])
+        self.assertEqual(self.cache_delays, [2])
+        self.assertFalse((self.root / ".engine-lean-path").exists())
 
     def test_repository_build_drops_only_clashing_modules_and_their_dependents(self):
         project = self.root / "lib"
