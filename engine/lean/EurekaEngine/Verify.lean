@@ -216,12 +216,17 @@ def compareDecl (envC : Environment) (opts : Options) (useDefEq : Bool) (sorried
     if ctors != cv.ctors || rv.numParams != cv.numParams || rv.numIndices != cv.numIndices then
       return #[s!"Definition '{n}' does not match expected signature: constructors differ"]
     for (c, actual) in rv.ctors.zip ctors do
+      let ctorName := if req.name.hasMacroScopes then
+        c.eraseMacroScopes.replacePrefix req.name.eraseMacroScopes n else c
       match envC.find? actual, req.decl.env.find? c with
       | some cc, some rc =>
         let expectedType := translateConstants generatedNames rc.type
         if !(← typesMatch envC opts useDefEq sorried expectedType (cc.instantiateTypeLevelParams levels)) then
-          return #[s!"Definition '{c}' does not match expected signature: expected type {← ppIn envC opts expectedType}, got {← ppIn envC opts cc.type}"]
-      | _, _ => return #[s!"Missing required declaration '{c}'"]
+          let expected ← ppIn envC opts expectedType
+          let got ← ppIn envC opts cc.type
+          return #[s!"Definition '{ctorName}' does not match expected signature: " ++
+            s!"expected type {expected}, got {got}"]
+      | _, _ => return #[s!"Missing required declaration '{ctorName}'"]
     if let some detail ← structureProjectionMismatch envC opts useDefEq sorried req cand generatedNames then
       return #[s!"Definition '{n}' does not match expected signature: {detail}"]
   | .axiomInfo _, .axiomInfo _ => pure ()
@@ -283,14 +288,11 @@ private def candidateDeclaration (byName : Std.HashMap Name Required) (formalNam
   guard (!formalNames.contains matched.decl.userName)
   return matched
 
-private def hasHygienicBody (req : Required) : Bool :=
-  req.decl.generated && req.name.hasMacroScopes &&
-    match req.info with
-    | .thmInfo _ | .defnInfo _ | .opaqueInfo _ => true
-    | _ => false
-
 private def writtenBodyArgument (req : Required) : Option (Nat × Nat) := do
-  guard (hasHygienicBody req)
+  guard req.decl.generated
+  match req.info with
+  | .thmInfo _ | .defnInfo _ | .opaqueInfo _ => pure ()
+  | _ => none
   let body ← req.decl.syn.body?
   guard (body.isOfKind ``Parser.Command.declValSimple)
   invocationRange req.decl.cmd body[1]
@@ -319,9 +321,10 @@ private def bodyInvocationShapes (decls : Array Required) : Std.HashMap Nat Synt
 
 private def bodyInvocationOrigin (shapes : Std.HashMap Nat Syntax) (req : Required) :
     Option InvocationOrigin := do
-  guard (hasHygienicBody req)
-  let stx ← shapes[req.decl.cmd.index]?
-  return { stem := req.decl.userName.eraseMacroScopes, kind := req.decl.syn.kind, stx }
+  let origin ← invocationOrigin req
+  -- A named theorem can provide the written proof argument for a generated type's invocation.
+  let stx := shapes.getD req.decl.cmd.index origin.stx
+  return { origin with kind := req.decl.syn.kind, stx }
 
 /-- When a written body edit changes a scope number, compare occurrences of the same
 macro invocation in declaration order. Each matched candidate can satisfy one obligation. -/
@@ -336,7 +339,7 @@ private def pairDeclarations (formal candidate obligations : Array Required) :
   let candidateOrigins := groupInvocations candidate invocationOrigin
   let exact := obligations.map fun req =>
     (req, candidateDeclaration byName formalNames formalOrigins candidateOrigins req)
-  if !obligations.any hasHygienicBody then return exact
+  if formalOrigins.isEmpty then return exact
   let formalGroups :=
     groupInvocations obligations (bodyInvocationOrigin (bodyInvocationShapes formal))
   let candidateGroups :=

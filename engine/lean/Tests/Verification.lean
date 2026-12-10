@@ -399,6 +399,44 @@ emitType answer
         tool.errors.any (fun error => (error.splitOn diagnostic).length > 1) do
       throw <| IO.userError s!"expected a mismatch in the changed generated type: {rejected}"
 
+def verifyReorderedGeneratedTypes (env : Environment) : IO Unit := do
+  let structureHeader := r#"open Lean
+namespace Boxes
+macro "emitBox " claim:ident " carrying " t:term " with " proof:term : command => do
+  let t ← if claim.getId == `claim1 then `(term| Fin 2) else pure t
+  let field := mkIdent `payload
+  let data ← `(command| structure Box where
+    $field:ident : $t)
+  let claimDecl ← `(command| theorem $claim (x : Box) : Box.payload x = Box.payload x := $proof)
+  return ⟨mkNullNode #[data, claimDecl]⟩
+"#
+  let inductiveHeader := structureHeader
+    |>.replace "structure Box where\n    $field:ident : $t"
+      "inductive Box where\n    | $field:ident : $t → Box"
+    |>.replace "Box.payload x = Box.payload x" "x = x"
+  let invocation (index : Nat) (proof : String) :=
+    s!"emitBox claim{index} carrying (Fin {index + 1}) with {proof}\n"
+  let keys := List.range 4
+  let formal := String.join (keys.map (invocation · "(by sorry)")) ++ "end Boxes\n"
+  let reordered := String.join (keys.reverse.map (invocation · "rfl")) ++ "end Boxes\n"
+  let box := "Boxes.Box._generated_2"
+  let comparison := [("use_def_eq", toJson false)]
+  for (header, failed, constructor) in [
+      (structureHeader, #[box, "Boxes.claim1"], box ++ ".mk"),
+      (inductiveHeader, #[box], box ++ ".payload")] do
+    expectVerdict (← verifySources env (header ++ formal) (header ++ reordered) comparison)
+      true #[]
+    let changed := header.replace "then `(term| Fin 2)" "then `(term| Fin 9)"
+    let result ← verifySources env (header ++ formal) (changed ++ reordered) comparison
+    expectVerdict result false failed
+    let lean ← IO.ofExcept (result.getObjValAs? Msgs "lean_messages")
+    let tool ← IO.ofExcept (result.getObjValAs? Msgs "tool_messages")
+    let signatureStart := s!"Definition '{constructor}' does not match expected signature: " ++
+      "expected type Fin 2 → "
+    unless lean.errors.isEmpty && (tool.errors[0]?.any fun error =>
+        error.startsWith signatureStart && (error.splitOn ", got Fin 9 → ").length == 2) do
+      throw <| IO.userError s!"unexpected comparison of reordered generated types: {result}"
+
 def verifyNumeralDiagnostics (env : Environment) : IO Unit := do
   let formal := "theorem answer : (1 : Int) - 2 = 0 := sorry"
   let candidate := "theorem answer : (1 : Nat) - 2 = 0 := rfl"
