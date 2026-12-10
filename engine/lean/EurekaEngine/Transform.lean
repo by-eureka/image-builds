@@ -135,7 +135,8 @@ private def indexHaveTermInfos (cmd : CmdInfo) (cancelTk? : Option IO.CancelToke
     checkCancellation cancelTk?
     unless info.isBinder do
       let range := haveTermRange info.stx
-      index := index.insert range ((index.getD range #[]).push term)
+      -- Reuse the array when tactics elaborate one range across many branches.
+      index := index.alter range fun terms => some ((terms.getD #[]).push term)
   return index
 
 private def isHaveHole (stx : Syntax) : Bool :=

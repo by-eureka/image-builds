@@ -339,6 +339,25 @@ def eraseManyInferredHaves (env : Environment) : IO Unit := do
   unless (← output result) == expected && messages.warnings.isEmpty do
     throw <| IO.userError "erasure mixed inferred types between bindings in a mutual block"
 
+def eraseHaveRepeatedAcrossGoals (env : Environment) : IO Unit := do
+  let base ← initBase env
+  let source := r#"import Init
+set_option maxHeartbeats 1000000
+abbrev Goal : Nat → Prop
+  | 0 => True
+  | n + 1 => Goal n ∧ Goal n
+theorem repeated : Goal 8 := by
+  repeat' apply And.intro
+  all_goals
+    have evidence := True.intro
+    exact evidence
+"#
+  let result ← transform base have2sorry source
+  let expected := source.replace "have evidence := True.intro" "have evidence : True := sorry"
+  let messages ← IO.ofExcept (result.getObjValAs? Msgs "tool_messages")
+  unless (← output result) == expected && messages.warnings.isEmpty do
+    throw <| IO.userError s!"erasing a binding shared by many goals changed the proof or reported a warning: {result}"
+
 def eraseInferredHaveCancellation (env : Environment) : IO Unit := do
   let base ← initBase env
   let base ← loadStrictHeaders base {} #["import Lean\n"]
