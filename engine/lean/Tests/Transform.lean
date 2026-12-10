@@ -320,6 +320,65 @@ def eraseInferredHaveTypes (env : Environment) : IO Unit := do
     unless content == source && messages.warnings.any (fun w => (w.splitOn "different inferred types").length > 1) do
       throw <| IO.userError s!"the shared binding changed types: {result}"
 
+def eraseManyInferredHaves (env : Environment) : IO Unit := do
+  let base ← initBase env
+  let header := "import Init\nset_option linter.unusedVariables false\nmutual\n"
+  let proof (name type value : String) (inferred : Bool) :=
+    let binding := if inferred then "have h := " ++ value else "have h : " ++ type ++ " := sorry"
+    s!"theorem {name} : True := by\n" ++
+      String.join (List.replicate 48 ("  " ++ binding ++ "\n  clear h\n")) ++
+      "  exact True.intro\n"
+  let document (inferred : Bool) := header ++ proof "first" "Nat" "Nat.succ 0" inferred ++
+    proof "second" "Bool" "Bool.true" inferred ++ "end\n"
+  let source := document true
+  let expected := document false
+  unless !(← process base {} source).hasErrors do
+    throw <| IO.userError "the inferred-binding batch did not compile"
+  let result ← transform base have2sorry source
+  let messages ← IO.ofExcept (result.getObjValAs? Msgs "tool_messages")
+  unless (← output result) == expected && messages.warnings.isEmpty do
+    throw <| IO.userError "erasure mixed inferred types between bindings in a mutual block"
+
+def eraseInferredHaveCancellation (env : Environment) : IO Unit := do
+  let base ← initBase env
+  let base ← loadStrictHeaders base {} #["import Lean\n"]
+  IO.FS.withTempDir fun dir => do
+    let source := "import Lean\nopen Lean PrettyPrinter.Delaborator\n" ++
+      "def EraseTarget (_ : Nat) : Prop := True\n" ++
+      "def evidence (n : Nat) : EraseTarget n := True.intro\n" ++
+      "@[delab app.EraseTarget] def traceErasure : Delab := do\n" ++
+      "  let some n := ← Meta.getNatValue? (← SubExpr.getExpr).appArg! | failure\n" ++
+      s!"  let dir : System.FilePath := {reprStr dir.toString}\n" ++
+      "  IO.FS.writeFile (dir / toString n) \"started\"\n" ++
+      "  for _ in [0:5000] do\n" ++
+      "    if ← (dir / \"resume\").pathExists then break\n" ++
+      "    IO.sleep 2\n" ++
+      "  let name := mkIdent `EraseTarget\n" ++
+      "  let literal := Syntax.mkNumLit (toString n)\n" ++
+      "  `($name:ident $literal:num)\n" ++
+      "theorem answer : True := by\n  have h := evidence 0\n  clear h\n" ++
+      "  have h := evidence 1\n  exact h\n"
+    let args := Json.mkObj [
+      ("content", toJson source), ("ignore_imports", toJson false), ("reparse", toJson false),
+      ("timeout_seconds", toJson (0.125 : Float))]
+    let token ← IO.CancelToken.new
+    let watcher ← IO.asTask (prio := .dedicated) do
+      for _ in [0:5000] do
+        if ← (dir / "0").pathExists then
+          token.set
+          IO.FS.writeFile (dir / "resume") ""
+          return true
+        IO.sleep 2
+      IO.FS.writeFile (dir / "resume") ""
+      return false
+    let result ← (have2sorry base args (some token)).run.toBaseIO
+    unless ← IO.ofExcept (← IO.wait watcher) do
+      throw <| IO.userError "the erasure fixture never started printing an inferred type"
+    let .error (.runtime "lean worker timeout after 0.125s" (some "LeanTimeout")) ← IO.ofExcept result
+      | throw <| IO.userError "erasure did not return the deadline error after type printing"
+    if ← (dir / "1").pathExists then
+      throw <| IO.userError "erasure printed another inferred type after cancellation"
+
 def eraseHaveSelection (env : Environment) : IO Unit := do
   let base ← initBase env
   let header := "import Init\n"
