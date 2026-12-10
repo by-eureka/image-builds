@@ -88,9 +88,12 @@ jobs:
       - name: Compile the native test driver
         working-directory: engine/lean
         run: lake build unitTests
-      - name: Run native tests
+      - name: Run native worker and transformation tests
         working-directory: engine/lean
-        run: timeout --kill-after=15s 300s lake test
+        run: timeout --kill-after=15s 300s lake test -- --suite engine
+      - name: Run native verification and disproof tests
+        working-directory: engine/lean
+        run: timeout --kill-after=15s 300s lake test -- --suite proof-checks
       - name: Verify proof outcomes with the release client
         working-directory: engine/lean
         run: |

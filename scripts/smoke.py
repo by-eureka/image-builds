@@ -54,12 +54,22 @@ def verify_engine(command, imports, name, timeout):
         cases.extend(specialist_cases(name))
     typed = (f'{imports}\ntheorem eureka_smoke_local_type : True := by\n'
              '  have h : (have P := True; P) := trivial\n  exact h')
+    mutual = (f'{imports}\nmutual\n'
+              '  theorem eureka_smoke_nat (n : Nat) : n = n := by\n'
+              '    have value := n\n    rfl\n'
+              '  theorem eureka_smoke_bool (b : Bool) : b = b := by\n'
+              '    have value := b\n    rfl\nend')
+    erased_mutual = mutual.replace('have value := n', 'have value : Nat := sorry').replace(
+        'have value := b', 'have value : Bool := sorry') + '\n'
+    mutual_args = {'content': mutual, 'delab_options': {'pp.notation': False}}
     data = (f'{imports}\ntheorem eureka_smoke_local_value : True := by\n'
             '  have localCount := (2 : Nat)\n  trivial')
     bad_input = {'id': 'fractional', 'tool': 'check', 'args': {'content': complete, 'verbosity': 1.5}}
     requests = [bad_input, *({'id': key, 'tool': tool, 'args': args} for key, tool, args, _, _ in cases)]
     requests.extend([
         {'id': 'erase', 'tool': 'have2sorry', 'args': {'content': typed}},
+        {'id': 'cached-mutual', 'tool': 'have2sorry', 'args': {**mutual_args, 'ignore_imports': True}},
+        {'id': 'explicit-mutual', 'tool': 'have2sorry', 'args': {**mutual_args, 'ignore_imports': False}},
         {'id': 'lift', 'tool': 'have2lemma', 'args': {'content': data, 'reconstruct_callsite': True}},
     ])
     transcript = ''.join(json.dumps(request) + '\n' for request in requests)
@@ -69,7 +79,7 @@ def verify_engine(command, imports, name, timeout):
         raise ValueError(f'Unexpected Engine greeting: {ready}')
     if len(responses) != len(requests):
         raise ValueError(f'Expected {len(requests)} Engine responses, received {len(responses)}')
-    invalid, *proofs, erased, lifted = responses
+    invalid, *proofs, erased, cached_mutual, explicit_mutual, lifted = responses
     if invalid != {'id': 'fractional', 'result': {'user_error': 'invalid args: verbosity: Nat expected'}}:
         raise ValueError(f'Unexpected Engine argument validation: {invalid}')
     for (key, _, args, okay, failed), response in zip(cases, proofs):
@@ -82,6 +92,8 @@ def verify_engine(command, imports, name, timeout):
 
     for response, key, expected in [
         (erased, 'erase', {'content': typed.replace(':= trivial', ':= sorry') + '\n'}),
+        (cached_mutual, 'cached-mutual', {'content': erased_mutual}),
+        (explicit_mutual, 'explicit-mutual', {'content': erased_mutual}),
         (lifted, 'lift', {'content': data + '\n', 'lemma_names': []}),
     ]:
         result = response.get('result', {})

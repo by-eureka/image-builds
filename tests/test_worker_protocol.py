@@ -24,10 +24,18 @@ class WorkerProtocol(unittest.TestCase):
         different = reply("valid", True, [])
         different["result"]["content"] = source.replace("import Init", "import Lean")
         rejected = {"id": "fractional", "result": {"user_error": "invalid args: verbosity: Nat expected"}}
+        erased_mutual = ("import Init\nmutual\n"
+                         "  theorem eureka_smoke_nat (n : Nat) : n = n := by\n"
+                         "    have value : Nat := sorry\n    rfl\n"
+                         "  theorem eureka_smoke_bool (b : Bool) : b = b := by\n"
+                         "    have value : Bool := sorry\n    rfl\nend\n")
         transforms = [
             {"id": "erase", "result": {"content": "import Init\ntheorem eureka_smoke_local_type : True := by\n"
                                                   "  have h : (have P := True; P) := sorry\n  exact h\n",
                                       "lean_messages": {"errors": []}, "tool_messages": {"errors": []}}},
+            *({"id": key, "result": {"content": erased_mutual, "lean_messages": {"errors": []},
+                                     "tool_messages": {"errors": []}}}
+              for key in ("cached-mutual", "explicit-mutual")),
             {"id": "lift", "result": {"content": "import Init\ntheorem eureka_smoke_local_value : True := by\n"
                                                  "  have localCount := (2 : Nat)\n  trivial\n",
                                      "lemma_names": [], "lean_messages": {"errors": []},
@@ -40,7 +48,7 @@ class WorkerProtocol(unittest.TestCase):
             ("different source or import header", [ready, rejected, reply("valid", True, []), *replies[1:]]),
             ("different source or import header", [ready, rejected, *replies[:3], reply("explicit", True, []), *replies[4:]]),
             ("greeting", [dict(ready, environment="other"), rejected, *replies]),
-            ("Expected 10", [ready, rejected, *replies[:-1]]),
+            ("Expected 12 Engine responses, received 11", [ready, rejected, *replies[:-1]]),
             ("result for changed", [ready, rejected, *replies[:-1], reply("changed", True, failed)]),
             ("result for valid", [ready, rejected, replies[1], replies[0], *replies[2:]]),
             ("result for invalid", [ready, rejected, replies[0], {"id": "invalid", "result": {"okay": False}}, *replies[2:]]),
@@ -52,17 +60,19 @@ class WorkerProtocol(unittest.TestCase):
                 with patch("smoke.subprocess.check_output", return_value=output), self.assertRaisesRegex(ValueError, expected_error):
                     verify_engine(["test-worker"], "import Init", "core", 30)
 
-        for index, replacement, expected_error in [
-            (0, {"content": source}, "transformation for erase"),
-            (0, {"lean_messages": {"errors": ["type mismatch"]}}, "transformation for erase"),
-            (1, {"lemma_names": ["eureka_smoke_local_value.localCount"]}, "transformation for lift"),
-            (1, {"tool_messages": {"errors": ["failed"]}}, "transformation for lift"),
-            (1, {"tool_messages": {"errors": [], "warnings": []}}, "skipped data-valued"),
+        wrong_mutual = {"content": erased_mutual.replace("have value : Bool", "have value : Nat")}
+        for key, replacement, expected_error in [
+            ("erase", {"content": source}, "transformation for erase"),
+            ("erase", {"lean_messages": {"errors": ["type mismatch"]}}, "transformation for erase"),
+            ("cached-mutual", wrong_mutual, "transformation for cached-mutual"),
+            ("explicit-mutual", wrong_mutual, "transformation for explicit-mutual"),
+            ("lift", {"lemma_names": ["eureka_smoke_local_value.localCount"]}, "transformation for lift"),
+            ("lift", {"tool_messages": {"errors": ["failed"]}}, "transformation for lift"),
+            ("lift", {"tool_messages": {"errors": [], "warnings": []}}, "skipped data-valued"),
         ]:
-            with self.subTest(index=index, replacement=replacement):
-                responses = [*transforms]
-                original = transforms[index]
-                responses[index] = {**original, "result": {**original["result"], **replacement}}
+            with self.subTest(key=key, replacement=replacement):
+                responses = [{**row, "result": {**row["result"], **replacement}} if row["id"] == key else row
+                             for row in transforms]
                 output = "\n".join(map(json.dumps, [ready, rejected, *replies, *responses]))
                 with patch("smoke.subprocess.check_output", return_value=output), self.assertRaisesRegex(ValueError, expected_error):
                     verify_engine(["test-worker"], "import Init", "core", 30)

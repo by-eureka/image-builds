@@ -55,7 +55,8 @@ def transformResponse (base : BaseEnv) (ta : TransformArgs) (cancelTk? : Option 
     (original : Processed) (newContent : String) (tool : Msgs) (t0 : Nat)
     (extra : Array (String × Json) := #[]) : EngineM Json := do
   let newContent := if newContent.endsWith "\n" then newContent else newContent ++ "\n"
-  let lean ← tryLeanIO ta.common.timeoutSeconds <|
+  let lean ← tryLeanIO ta.common.timeoutSeconds do
+    checkCancellation cancelTk?
     if ta.reparse then do
       -- Re-elaborate the transformed output for fresh messages.
       let p' ← process base (ta.common.toConfig cancelTk?) newContent
@@ -119,6 +120,23 @@ def haveHasType (declNode : Syntax) : Bool :=
     (a.getKind == nullKind && a.getNumArgs > 0 && a[0].isOfKind ``Parser.Term.typeSpec)
 
 private abbrev HaveTermInfo := ContextInfo × TermInfo × List MetavarContext
+private abbrev HaveTermRange := Option Nat × Option Nat
+private abbrev HaveTermIndex := Std.HashMap HaveTermRange (Array HaveTermInfo)
+
+private def haveTermRange (stx : Syntax) : HaveTermRange :=
+  (stx.getPos?.map (·.idx), stx.getTailPos?.map (·.idx))
+
+/-- Keep the tree order of the snapshots when a tactic elaborates one source range more than once. -/
+private def indexHaveTermInfos (cmd : CmdInfo) (cancelTk? : Option IO.CancelToken) :
+    IO HaveTermIndex := do
+  checkCancellation cancelTk?
+  let mut index := {}
+  for term@(_, info, _) in termInfosWithTacticContexts cmd do
+    checkCancellation cancelTk?
+    unless info.isBinder do
+      let range := haveTermRange info.stx
+      index := index.insert range ((index.getD range #[]).push term)
+  return index
 
 private def isHaveHole (stx : Syntax) : Bool :=
   stx.isOfKind ``Parser.Term.hole || stx.isOfKind ``Parser.Term.syntheticHole
@@ -127,20 +145,22 @@ private partial def haveHoles (acc : Array Syntax) (stx : Syntax) : Array Syntax
   if isHaveHole stx then acc.push stx else stx.getArgs.foldl haveHoles acc
 
 private def haveTermInfosAt (terms : Array HaveTermInfo) (stx : Syntax) : Array HaveTermInfo :=
-  terms.filter fun (_, ti, _) =>
-    !ti.isBinder && ti.stx.getPos? == stx.getPos? && ti.stx.getTailPos? == stx.getTailPos?
+  let range := haveTermRange stx
+  terms.filter fun (_, ti, _) => !ti.isBinder && haveTermRange ti.stx == range
 
 /-- A single source site may be elaborated in multiple branches of a tactic. -/
 private def renderHaveTerm (terms : Array HaveTermInfo) (ppOpts : Options)
-    (infer := false) : IO (Except String String) := do
+    (infer := false) (cancelTk? : Option IO.CancelToken := none) : IO (Except String String) := do
   let mut text? := none
   for (ctx, ti, contexts) in terms do
+    checkCancellation cancelTk?
     let rendered ← (ctx.runMetaM ti.lctx do
       let expr ← if infer then inferType ti.expr else pure ti.expr
       let expr ← instantiateAtSite expr contexts
       if expr.hasMVar || expr.hasSorry then return none
       return some (← withOptions (fun o => mergeOptions o ppOpts)
         (ppExpr (annotateNumeralTypes expr))).pretty).toBaseIO
+    checkCancellation cancelTk?
     let some text := rendered.toOption.join | return .error "its inferred type could not be recovered"
     if text?.any (· != text) then return .error "it has different inferred types at the same source site"
     text? := some text
@@ -156,8 +176,9 @@ private def inferredHaveBinderNames (binder : Syntax) : Array Syntax :=
   else #[]
 
 /-- An untyped binder group can infer a different type for each name. -/
-private def annotateHaveBinder (src : String) (terms : Array HaveTermInfo) (ppOpts : Options)
-    (binder : Syntax) (names : Array Syntax) : IO (Except String (Array Edit)) := do
+private def annotateHaveBinder (src : String) (termsAt : Syntax → Array HaveTermInfo)
+    (ppOpts : Options) (binder : Syntax) (names : Array Syntax)
+    (cancelTk? : Option IO.CancelToken := none) : IO (Except String (Array Edit)) := do
   let single := names[0]? == some binder
   let (opening, closing) :=
     if binder.isOfKind ``Parser.Term.implicitBinder then ("{", "}")
@@ -173,15 +194,16 @@ private def annotateHaveBinder (src : String) (terms : Array HaveTermInfo) (ppOp
   for name in names do
     let (some b, some e) := (name.getPos?, name.getTailPos?)
       | return .error "a binder's range could not be recovered"
-    let candidates := (haveTermInfosAt terms name).filter fun (_, ti, _) => isHaveHole ti.stx
-    match ← renderHaveTerm candidates ppOpts with
+    let candidates := (termsAt name).filter fun (_, ti, _) => isHaveHole ti.stx
+    match ← renderHaveTerm candidates ppOpts (cancelTk? := cancelTk?) with
     | .ok type => edits := edits.push ⟨b.idx, e.idx, opening ++ sliceStr src b e ++ " : " ++ type ++ closing⟩
     | .error reason => return .error reason
   return .ok edits
 
-/-- Preserve type information that was inferred from the body before replacing it with `sorry`. -/
-def haveSorryEdits (src : String) (cmd : CmdInfo) (haveStx : Syntax)
-    (ppOpts : Options) : IO (Array Edit × Option String) := do
+private def haveSorryEditsWith (src : String) (haveStx : Syntax) (ppOpts : Options)
+    (getTermsAt : IO (Syntax → Array HaveTermInfo)) (cancelTk? : Option IO.CancelToken) :
+    IO (Array Edit × Option String) := do
+  checkCancellation cancelTk?
   let some decl := haveDeclNode? haveStx | return (#[], some "have without a body")
   let args := decl.getArgs
   let some index := args.findIdx? (fun stx =>
@@ -198,18 +220,18 @@ def haveSorryEdits (src : String) (cmd : CmdInfo) (haveStx : Syntax)
   let binders := decl[1].getArgs.filterMap fun binder =>
     let names := inferredHaveBinderNames binder
     if names.isEmpty then none else some (binder, names)
-  let terms := if typed && holes.isEmpty && binders.isEmpty then #[] else termInfosWithTacticContexts cmd
+  let termsAt ← if typed && holes.isEmpty && binders.isEmpty then pure (fun _ => #[]) else getTermsAt
   let mut edits := #[]
   for (binder, names) in binders do
-    match ← annotateHaveBinder src terms ppOpts binder names with
+    match ← annotateHaveBinder src termsAt ppOpts binder names cancelTk? with
     | .ok annotated => edits := edits ++ annotated
     | .error reason => return keep reason
   for hole in holes do
-    let candidates := (haveTermInfosAt terms hole).filter fun (_, ti, _) => ti.stx.getKind == hole.getKind
+    let candidates := (termsAt hole).filter fun (_, ti, _) => ti.stx.getKind == hole.getKind
     -- Anonymous binders and pattern wildcards can have the same spelling.
     if candidates.isEmpty then continue
     let (some b, some e) := (hole.getPos?, hole.getTailPos?) | continue
-    match ← renderHaveTerm candidates ppOpts with
+    match ← renderHaveTerm candidates ppOpts (cancelTk? := cancelTk?) with
     | .ok text => edits := edits.push ⟨b.idx, e.idx, "(" ++ text ++ ")"⟩
     | .error reason => return keep reason
   let edit ← if typed then
@@ -220,18 +242,25 @@ def haveSorryEdits (src : String) (cmd : CmdInfo) (haveStx : Syntax)
   else
     -- Lean records the omitted result type on the binding's head, including
     -- for equation-style bindings where the alternatives have no term info.
-    let inferred := (haveTermInfosAt terms decl[0]).filter fun (_, ti, _) => isHaveHole ti.stx
+    let inferred := (termsAt decl[0]).filter fun (_, ti, _) => isHaveHole ti.stx
     let type ← if !inferred.isEmpty || !assigned then
-      renderHaveTerm inferred ppOpts
+      renderHaveTerm inferred ppOpts (cancelTk? := cancelTk?)
     else
       let value := args[index + 1]!
-      let candidates := haveTermInfosAt terms value
+      let candidates := termsAt value
       let exact := candidates.filter fun (_, ti, _) => ti.stx.getKind == value.getKind
-      renderHaveTerm (if exact.isEmpty then candidates else exact) ppOpts (infer := true)
+      renderHaveTerm (if exact.isEmpty then candidates else exact) ppOpts true cancelTk?
     match type with
     | .ok text => pure ⟨begin.idx, stop.idx, s!": {text} := sorry"⟩
     | .error reason => return keep reason
   return (edits.push edit, none)
+
+/-- Preserve type information that was inferred from the body before replacing it with `sorry`. -/
+def haveSorryEdits (src : String) (cmd : CmdInfo) (haveStx : Syntax)
+    (ppOpts : Options) : IO (Array Edit × Option String) :=
+  haveSorryEditsWith src haveStx ppOpts (do
+    let index ← indexHaveTermInfos cmd none
+    return fun stx => index.getD (haveTermRange stx) #[]) none
 
 partial def usesWrittenRange (edit : Edit) (stx : Syntax) : Bool :=
   let overlaps (info : SourceInfo) :=
@@ -304,14 +333,25 @@ def have2sorry : Tool := fun base args cancelTk? => do
   let p ← runProcess base cfg ta.content ta.common.timeoutSeconds
   let decls ← stableGeneratedNames <$> tryIO (collectElaboratedDecls p)
   let chosen ← selectedDecls p ta.sel decls
+  -- Members of one command are adjacent in the selection.
+  let lastIndex ← tryIO (IO.mkRef (none : Option (Nat × HaveTermIndex)))
   let mut edits : Array Edit := #[]
   let mut generatedEdits : Array Edit := #[]
   let mut generatedCommands : Std.HashSet Nat := {}
   let mut tool : Msgs := {}
   for d in chosen do
+    tryLeanIO ta.common.timeoutSeconds (checkCancellation cancelTk?)
     let some body := d.syn.body? | continue
+    let termsAt : IO (Syntax → Array HaveTermInfo) := do
+      let saved := (← lastIndex.get).filter (·.1 == d.cmd.index)
+      let index ← if let some (_, index) := saved then pure index else do
+        let index ← indexHaveTermInfos d.cmd cancelTk?
+        lastIndex.set (some (d.cmd.index, index))
+        pure index
+      return fun stx => index.getD (haveTermRange stx) #[]
     let mut bindingEnd := 0
     for h in haveNodes body do
+      tryLeanIO ta.common.timeoutSeconds (checkCancellation cancelTk?)
       -- Nodes arrive in source order. Keep the binders and type of an erased
       -- binding intact, then resume at the continuation after its value.
       if let some pos := h.getPos? then
@@ -323,7 +363,8 @@ def have2sorry : Tool := fun base args cancelTk? => do
           tool := tool.warning s!"A have in '{d.userName}' was kept because its macro argument supplies another declaration"
           bindingEnd := range.2
           continue
-      let (changes, warn?) ← tryIO (haveSorryEdits p.content d.cmd h ta.common.ppOptions)
+      let (changes, warn?) ← tryLeanIO ta.common.timeoutSeconds <|
+        haveSorryEditsWith p.content h ta.common.ppOptions termsAt cancelTk?
       if let some e := changes.back? then
         if d.generated then
           let some (start, stop) := site | continue
@@ -384,7 +425,7 @@ private def erasedBinderEdits (src : String) (terms : Array HaveTermInfo) (opts 
   for binder in binders.getArgs do
     let names := inferredHaveBinderNames binder
     if !names.isEmpty then
-      match ← annotateHaveBinder src terms opts binder names with
+      match ← annotateHaveBinder src (haveTermInfosAt terms) opts binder names with
       | .ok annotated => edits := edits ++ annotated
       | .error reason => return .error reason
     else
