@@ -157,9 +157,14 @@ class EngineSmoke(unittest.TestCase):
                 return "import Init\n"
             self.assertEqual(command[command.index("--network") + 1], "none")
             self.assertEqual(command[command.index("--pull") + 1], "never")
-            invalid, *cases, erase, cached_mutual, explicit_mutual, lift = map(json.loads, kwargs["input"].splitlines())
+            invalid, deadline, *cases, erase, cached_mutual, explicit_mutual, lift = map(
+                json.loads, kwargs["input"].splitlines())
             self.assertEqual(invalid, {"id": "fractional", "tool": "check",
                                        "args": {**cases[0]["args"], "verbosity": 1.5}})
+            self.assertEqual(deadline, {"id": "strict-timeout", "tool": "check", "args": {
+                "content": "import Init.System.IO\n#eval IO.sleep 2000\n",
+                "ignore_imports": False, "timeout_seconds": 0.25,
+            }})
             self.assertEqual([r["id"] for r in cases], list(expected))
             self.assertEqual([r["tool"] for r in cases[:7]], ["check"] * 4 + ["verify_proof"] * 3)
             self.assertTrue(all(r["args"]["content"].startswith("import Init\n") for r in cases[:7] if r["id"] != "explicit"))
@@ -203,6 +208,9 @@ class EngineSmoke(unittest.TestCase):
             self.assertEqual(kwargs["timeout"], 480)
             return "\n".join(json.dumps(r) for r in [{"event": "ready", "environment": name or "core"},
                         {"id": "fractional", "result": {"user_error": "invalid args: verbosity: Nat expected"}},
+                        {"id": "strict-timeout", "result": {
+                            "error": "lean worker timeout after 0.25s", "error_type": "LeanTimeout",
+                        }},
                         *[{"id": key, "result": {"okay": not okay if key == rejected_case else okay, "failed_declarations": failures,
                                                  "content": payloads[key]["content"] + "\n"}}
                           for key, (okay, failures) in expected.items()],

@@ -24,6 +24,9 @@ class WorkerProtocol(unittest.TestCase):
         different = reply("valid", True, [])
         different["result"]["content"] = source.replace("import Init", "import Lean")
         rejected = {"id": "fractional", "result": {"user_error": "invalid args: verbosity: Nat expected"}}
+        expired = {"id": "strict-timeout", "result": {
+            "error": "lean worker timeout after 0.25s", "error_type": "LeanTimeout",
+        }}
         erased_mutual = ("import Init\nmutual\n"
                          "  theorem eureka_smoke_nat (n : Nat) : n = n := by\n"
                          "    have value : Nat := sorry\n    rfl\n"
@@ -48,7 +51,7 @@ class WorkerProtocol(unittest.TestCase):
             ("different source or import header", [ready, rejected, reply("valid", True, []), *replies[1:]]),
             ("different source or import header", [ready, rejected, *replies[:3], reply("explicit", True, []), *replies[4:]]),
             ("greeting", [dict(ready, environment="other"), rejected, *replies]),
-            ("Expected 12 Engine responses, received 11", [ready, rejected, *replies[:-1]]),
+            ("Expected 13 Engine responses, received 12", [ready, rejected, *replies[:-1]]),
             ("result for changed", [ready, rejected, *replies[:-1], reply("changed", True, failed)]),
             ("result for valid", [ready, rejected, replies[1], replies[0], *replies[2:]]),
             ("result for invalid", [ready, rejected, replies[0], {"id": "invalid", "result": {"okay": False}}, *replies[2:]]),
@@ -56,9 +59,16 @@ class WorkerProtocol(unittest.TestCase):
             ("result for changed", [ready, rejected, *replies[:-1], reply("changed", False, ["other"])]),
         ]:
             with self.subTest(reason=expected_error):
-                output = "\n".join(map(json.dumps, [*messages, *transforms]))
+                output = "\n".join(map(json.dumps, [*messages[:2], expired, *messages[2:], *transforms]))
                 with patch("smoke.subprocess.check_output", return_value=output), self.assertRaisesRegex(ValueError, expected_error):
                     verify_engine(["test-worker"], "import Init", "core", 30)
+
+        for bad_reply in (reply("strict-timeout", True, []), dict(expired, id="other")):
+            with self.subTest(bad_reply=bad_reply):
+                output = "\n".join(map(json.dumps, [ready, rejected, bad_reply, *replies, *transforms]))
+                with patch("smoke.subprocess.check_output", return_value=output):
+                    with self.assertRaisesRegex(ValueError, "strict-import timeout"):
+                        verify_engine(["test-worker"], "import Init", "core", 30)
 
         wrong_mutual = {"content": erased_mutual.replace("have value : Bool", "have value : Nat")}
         for key, replacement, expected_error in [
@@ -73,6 +83,6 @@ class WorkerProtocol(unittest.TestCase):
             with self.subTest(key=key, replacement=replacement):
                 responses = [{**row, "result": {**row["result"], **replacement}} if row["id"] == key else row
                              for row in transforms]
-                output = "\n".join(map(json.dumps, [ready, rejected, *replies, *responses]))
+                output = "\n".join(map(json.dumps, [ready, rejected, expired, *replies, *responses]))
                 with patch("smoke.subprocess.check_output", return_value=output), self.assertRaisesRegex(ValueError, expected_error):
                     verify_engine(["test-worker"], "import Init", "core", 30)

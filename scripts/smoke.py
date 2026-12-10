@@ -65,7 +65,11 @@ def verify_engine(command, imports, name, timeout):
     data = (f'{imports}\ntheorem eureka_smoke_local_value : True := by\n'
             '  have localCount := (2 : Nat)\n  trivial')
     bad_input = {'id': 'fractional', 'tool': 'check', 'args': {'content': complete, 'verbosity': 1.5}}
-    requests = [bad_input, *({'id': key, 'tool': tool, 'args': args} for key, tool, args, _, _ in cases)]
+    deadline = {'id': 'strict-timeout', 'tool': 'check', 'args': {
+        'content': 'import Init.System.IO\n#eval IO.sleep 2000\n',
+        'ignore_imports': False, 'timeout_seconds': 0.25,
+    }}
+    requests = [bad_input, deadline, *({'id': key, 'tool': tool, 'args': args} for key, tool, args, _, _ in cases)]
     requests.extend([
         {'id': 'erase', 'tool': 'have2sorry', 'args': {'content': typed}},
         {'id': 'cached-mutual', 'tool': 'have2sorry', 'args': {**mutual_args, 'ignore_imports': True}},
@@ -79,9 +83,13 @@ def verify_engine(command, imports, name, timeout):
         raise ValueError(f'Unexpected Engine greeting: {ready}')
     if len(responses) != len(requests):
         raise ValueError(f'Expected {len(requests)} Engine responses, received {len(responses)}')
-    invalid, *proofs, erased, cached_mutual, explicit_mutual, lifted = responses
+    invalid, expired, *proofs, erased, cached_mutual, explicit_mutual, lifted = responses
     if invalid != {'id': 'fractional', 'result': {'user_error': 'invalid args: verbosity: Nat expected'}}:
         raise ValueError(f'Unexpected Engine argument validation: {invalid}')
+    if expired != {'id': 'strict-timeout', 'result': {
+        'error': 'lean worker timeout after 0.25s', 'error_type': 'LeanTimeout',
+    }}:
+        raise ValueError(f'Unexpected Engine strict-import timeout: {expired}')
     for (key, _, args, okay, failed), response in zip(cases, proofs):
         result = response.get('result', {})
         if response.get('id') != key or result.get('okay') is not okay or result.get('failed_declarations') != failed:
