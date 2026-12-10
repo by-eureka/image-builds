@@ -22,7 +22,7 @@ For either family, the [planner](../scripts/plan.py) combines the inputs, SDK di
 
 ## Publish a verified pair
 
-1. Use **verify** for the selected version. Both native jobs check valid and invalid proofs. For Engine, the worker must reject fractional verbosity, then answer the proof requests on the same connection. It must return the checked source with the bundled imports and identify the declarations that failed verification.
+1. Use **verify** for the selected version. Both native jobs check valid and invalid proofs. For Engine, the worker must reject fractional verbosity, report an explicit-import timeout, and then answer the proof requests on the same connection. It must return the checked source with the bundled imports and identify the declarations that failed verification.
 2. For publication, the repository's `DOCKERHUB_TOKEN` secret must grant the publisher read/write access to the intended Docker Hub repository. Rotate expiring credentials in Docker Hub and update the secret. Before pushing, the release code checks the destination and visibility: public for Beam, private for Engine.
 3. Run **publish** for the same selection. Each platform candidate is uploaded by digest with provenance and an SBOM, pulled back and proof-tested. Each native job returns its tested index digest. Promotion reads those two digests, checks their architectures and attached manifest descriptors, assembles the release index and points the version alias to it. The summary records the source and index digest. Save this digest for deployments and rollback. [Native build and promotion](../.github/workflows/version.yml)
 
