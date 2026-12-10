@@ -157,7 +157,7 @@ class EngineSmoke(unittest.TestCase):
                 return "import Init\n"
             self.assertEqual(command[command.index("--network") + 1], "none")
             self.assertEqual(command[command.index("--pull") + 1], "never")
-            invalid, *cases, erase, lift = map(json.loads, kwargs["input"].splitlines())
+            invalid, *cases, erase, cached_mutual, explicit_mutual, lift = map(json.loads, kwargs["input"].splitlines())
             self.assertEqual(invalid, {"id": "fractional", "tool": "check",
                                        "args": {**cases[0]["args"], "verbosity": 1.5}})
             self.assertEqual([r["id"] for r in cases], list(expected))
@@ -186,6 +186,19 @@ class EngineSmoke(unittest.TestCase):
             self.assertTrue(lift["args"]["reconstruct_callsite"])
             self.assertIn("have h : (have P := True; P) := trivial", erase["args"]["content"])
             self.assertIn("have localCount := (2 : Nat)", lift["args"]["content"])
+            self.assertEqual(cached_mutual, {"id": "cached-mutual", "tool": "have2sorry",
+                                             "args": {"content": explicit_mutual["args"]["content"], "ignore_imports": True}})
+            self.assertEqual((explicit_mutual["id"], explicit_mutual["tool"]), ("explicit-mutual", "have2sorry"))
+            self.assertIs(explicit_mutual["args"]["ignore_imports"], False)
+            mutual_source = explicit_mutual["args"]["content"]
+            self.assertIn("mutual\n  theorem eureka_smoke_nat", mutual_source)
+            self.assertIn("    have value := n\n", mutual_source)
+            self.assertIn("    have value := b\n", mutual_source)
+            erased_mutual = mutual_source.replace("have value := n", "have value : Nat := sorry").replace(
+                "have value := b", "have value : Bool := sorry") + "\n"
+            mutual_replies = [{"id": key, "result": {"content": erased_mutual,
+                               "lean_messages": {"errors": []}, "tool_messages": {"errors": []}}}
+                              for key in ("cached-mutual", "explicit-mutual")]
             self.assertEqual(kwargs["timeout"], 480)
             return "\n".join(json.dumps(r) for r in [{"event": "ready", "environment": name or "core"},
                         {"id": "fractional", "result": {"user_error": "invalid args: verbosity: Nat expected"}},
@@ -194,6 +207,7 @@ class EngineSmoke(unittest.TestCase):
                           for key, (okay, failures) in expected.items()],
                         {"id": "erase", "result": {"content": erase["args"]["content"].replace(":= trivial", ":= sorry") + "\n",
                                                   "lean_messages": {"errors": []}, "tool_messages": {"errors": []}}},
+                        *mutual_replies,
                         {"id": "lift", "result": {"content": lift["args"]["content"] + "\n", "lemma_names": [],
                                                  "lean_messages": {"errors": []}, "tool_messages": {"errors": [],
                                                      "warnings": ["kept a data-valued goal in place: Nat"]}}}])
