@@ -14,6 +14,8 @@ from unittest.mock import patch
 SCRIPT = Path(__file__).resolve().parents[1] / "engine/docker/prepare-project.py"
 VERSION = "4.33.0"
 TOOLCHAIN = "leanprover/lean4:v" + VERSION
+PRIMARY_CACHE = ["lake", "exe", "cache", "get"]
+FALLBACK_CACHE = ["lake", "cache", "get"]
 
 
 class PrepareProject(unittest.TestCase):
@@ -54,7 +56,7 @@ class PrepareProject(unittest.TestCase):
     def test_pinned_mathlib_records_the_worker_environment_and_recovers_from_cache_failure(self):
         self.write(".lake/packages/mathlib/lean-toolchain", TOOLCHAIN)
         cached_binary = self.write(".lake/packages/mathlib/.lake/build/bin/cache-tool", "disposable")
-        self.cache_failures = [["lake", "exe", "cache", "get"]]
+        self.cache_failures = [PRIMARY_CACHE, PRIMARY_CACHE]
         self.prepare("--mathlib-rev", "fixture-rev", "--build-env", "CI=1 OPTION=x=y")
         self.assertEqual((self.root / "lean-toolchain").read_text(), TOOLCHAIN + "\n")
         self.assertIn('rev = "fixture-rev"', (self.root / "lakefile.toml").read_text())
@@ -63,35 +65,42 @@ class PrepareProject(unittest.TestCase):
         self.assertEqual((self.root / ".engine-smoke.lean").read_text(), "import Mathlib\n#eval 1 + 1\n")
         self.assertFalse(cached_binary.exists())
         commands = [cmd for cmd, _, _ in self.commands]
-        self.assertEqual(commands[:3], [["lake", "update"], ["lake", "exe", "cache", "get"], ["lake", "cache", "get"]])
+        self.assertEqual(commands[:4], [["lake", "update"], PRIMARY_CACHE, PRIMARY_CACHE, FALLBACK_CACHE])
         self.assertEqual(self.commands[0][2]["MATHLIB_NO_CACHE_ON_UPDATE"], "1")
-        self.assertEqual(self.commands[2][2]["OPTION"], "x=y")
-        self.assertEqual(self.cache_delays, [])
+        self.assertEqual(self.commands[3][2]["OPTION"], "x=y")
+        self.assertEqual(self.cache_delays, [2])
         self.assertFalse(any(cmd[:2] == ["lake", "build"] for cmd in commands))
 
     def test_partial_cache_retries_in_place_without_updating_lake_again(self):
         self.write(".lake/packages/mathlib/lean-toolchain", TOOLCHAIN)
-        commands = [["lake", "exe", "cache", "get"], ["lake", "cache", "get"]]
-        self.cache_failures = commands.copy()
+        self.cache_failures = [PRIMARY_CACHE]
         self.prepare("--mathlib-rev", "fixture-rev")
-        self.assertEqual([(command, cwd) for command, cwd, _ in self.commands[:4]], [
+        self.assertEqual([(command, cwd) for command, cwd, _ in self.commands[:3]], [
             (["lake", "update"], self.root),
-            (commands[0], self.root),
-            (commands[1], self.root),
-            (commands[0], self.root),
+            (PRIMARY_CACHE, self.root),
+            (PRIMARY_CACHE, self.root),
         ])
         self.assertEqual(self.cache_delays, [2])
         self.assertTrue((self.root / ".engine-lean-path").is_file())
 
+    def test_lake_cache_fallback_reuses_partial_downloads(self):
+        self.write(".lake/packages/mathlib/lean-toolchain", TOOLCHAIN)
+        self.cache_failures = [PRIMARY_CACHE, PRIMARY_CACHE, FALLBACK_CACHE]
+        self.prepare("--mathlib-rev", "fixture-rev")
+        commands = [command for command, _, _ in self.commands]
+        self.assertEqual(commands[:5], [["lake", "update"], PRIMARY_CACHE, PRIMARY_CACHE,
+                                       FALLBACK_CACHE, FALLBACK_CACHE])
+        self.assertEqual(self.cache_delays, [2, 2])
+
     def test_persistent_cache_failure_stops_after_one_retry(self):
         self.write(".lake/packages/mathlib/lean-toolchain", TOOLCHAIN)
-        commands = [["lake", "exe", "cache", "get"], ["lake", "cache", "get"]]
-        self.cache_failures = commands * 2
+        commands = [PRIMARY_CACHE, PRIMARY_CACHE, FALLBACK_CACHE, FALLBACK_CACHE]
+        self.cache_failures = commands.copy()
         with self.assertRaises(subprocess.CalledProcessError) as failed:
             self.prepare("--mathlib-rev", "fixture-rev")
         self.assertEqual(failed.exception.cmd, commands[-1])
-        self.assertEqual([command for command, _, _ in self.commands], [["lake", "update"], *commands, *commands])
-        self.assertEqual(self.cache_delays, [2])
+        self.assertEqual([command for command, _, _ in self.commands], [["lake", "update"], *commands])
+        self.assertEqual(self.cache_delays, [2, 2])
         self.assertFalse((self.root / ".engine-lean-path").exists())
 
     def test_repository_build_drops_only_clashing_modules_and_their_dependents(self):

@@ -23,12 +23,14 @@ def run(cmd, **kw):
     subprocess.run(cmd, check=True, **kw)
 
 
-def fetch_mathlib_cache(env):
+def fetch_cache_with_retry(command, env):
     try:
-        run(["lake", "exe", "cache", "get"], env=env)
+        run(command, env=env)
     except subprocess.CalledProcessError:
-        print("lake exe cache get failed; trying lake cache get", flush=True)
-        run(["lake", "cache", "get"], env=env)
+        # Retry in place so the downloader can reuse files from a partial transfer.
+        print("Mathlib cache download failed; retrying in 2 seconds", flush=True)
+        time.sleep(2)
+        run(command, env=env)
 
 
 def main():
@@ -121,12 +123,10 @@ def main():
         if fixed:
             print(f"umbrella {a.umbrella}: removed duplicate imports in {fixed} file(s)", flush=True)
     try:
-        fetch_mathlib_cache(env)
+        fetch_cache_with_retry(["lake", "exe", "cache", "get"], env)
     except subprocess.CalledProcessError:
-        # Retry in place so the downloader can reuse files from a partial transfer.
-        print("Mathlib cache download failed; retrying in 2 seconds", flush=True)
-        time.sleep(2)
-        fetch_mathlib_cache(env)
+        print("lake exe cache get failed; trying lake cache get", flush=True)
+        fetch_cache_with_retry(["lake", "cache", "get"], env)
     if a.repo_url:
         # Build the library's own modules (Mathlib comes from the cache).
         targets = [m for m in modules if m != "Mathlib"]

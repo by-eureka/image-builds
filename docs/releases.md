@@ -18,7 +18,7 @@ Open **Actions → Daily proof images → Run workflow** on `main`. Select a fam
 
 The offline Engine check erases a proof without changing its declared type and checks that a data-valued local binding stays in the returned source. It also checks that erasing local bindings in a mutual proof preserves their distinct inferred types with cached and explicit imports. Aeneas, Cslib, Physlib, PrimeGapsLib and TauCeti verify the [examples from their Engine guides](../engine/docs/examples) with both import modes. Both modes must accept the completed proof and reject the same statement with a placeholder.
 
-The Engine recipe checks the Mathlib toolchain before fetching its compiled artifacts. If both Lake cache commands fail, the recipe retries the download once in the same build so it can reuse files from the first attempt.
+The Engine recipe checks the Mathlib toolchain before fetching its compiled artifacts. It retries a failed cache command once in the same build to reuse partial downloads before trying the alternative cache command.
 
 For either family, the [planner](../scripts/plan.py) combines the inputs, SDK digests, recipe and proof checks into a build key. Changes to a release gate therefore requalify the affected images. The build stages let Beam updates reuse compiler and dependency layers.
 

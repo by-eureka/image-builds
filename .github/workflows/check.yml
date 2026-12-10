@@ -88,6 +88,9 @@ jobs:
       - name: Compile the native test driver
         working-directory: engine/lean
         run: lake build unitTests
+      - name: Import an artifact after retrying the cache download
+        if: matrix.version == '4.25.1'
+        run: python3 tests/integration/lake_cache_retry.py --lean-version "$LEAN_VERSION"
       - name: Run native worker and transformation tests
         working-directory: engine/lean
         run: timeout --kill-after=15s 300s lake test -- --suite engine
