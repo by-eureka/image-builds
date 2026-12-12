@@ -64,6 +64,7 @@ def sourceEdits : IO Unit := do
   eqValue "surviving position after a skipped edit" (editedPosition? edits 5) (some 7)
 
   eqValue "line ends are byte offsets including the final empty line" (lineEnds src) #[4, 13, 14]
+  eqValue "initial empty line and mixed line endings" (lineEnds "\nα\r\n\n") #[0, 3, 5, 6]
   eqValue "unterminated final line" (lineEnds "a\nβ") #[1, 4]
   eqValue "empty file" (lineEnds "") #[0]
   eqValue "preserve field after short identifier" (rewrittenIdent `item.proof `A.item `A.renamed) "renamed.proof"

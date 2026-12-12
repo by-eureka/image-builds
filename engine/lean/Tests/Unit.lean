@@ -211,6 +211,7 @@ private def runExtractionTests (base : EurekaEngine.BaseEnv) : IO Unit := do
   run_test Tests.proofStatesAtLineEnds base
   run_test Tests.proofStatesAtEndOfFile base
   run_test Tests.proofStateLookupMatchesEditor base
+  run_test Tests.proofStateRequestErrors base
   run_test Tests.proofStateSnapshotDiagnostics base
   run_test Tests.proofStatesReuseRendering base
   run_test Tests.proofStateOutputLimit base

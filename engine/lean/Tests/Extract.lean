@@ -893,6 +893,22 @@ theorem incomplete : True := by
     unless !actual.isEmpty && actual == expected do
       throw <| IO.userError s!"proof states differ from the editor lookup: {actual}"
 
+def proofStateRequestErrors (base : BaseEnv) : IO Unit := do
+  let content := ("content", toJson "import Init\nexample : True := by trivial")
+  for (fields, expected) in [
+      ([], "invalid args: content: String expected"),
+      ([content, ("ignore_imports", toJson "false")], "invalid args: ignore_imports: Bool expected")] do
+    let .error (.user message) ← (extractProofStates base (Json.mkObj fields) none).run
+      | throw <| IO.userError s!"expected a user error for {Json.mkObj fields}"
+    unless message == expected do
+      throw <| IO.userError s!"unexpected proof state error: {message}"
+  let cancelled ← IO.CancelToken.new
+  cancelled.set
+  let args := Json.mkObj [content, ("timeout_seconds", toJson (0.125 : Float))]
+  let .error (.runtime "lean worker timeout after 0.125s" (some "LeanTimeout")) ←
+      (extractProofStates base args (some cancelled)).run
+    | throw <| IO.userError "cancelled proof state request did not report its deadline"
+
 def proofStateSnapshotDiagnostics (base : BaseEnv) : IO Unit := do
   for async in [false, true] do
     let source := s!"import Init\nset_option Elab.async {async}\n" ++
