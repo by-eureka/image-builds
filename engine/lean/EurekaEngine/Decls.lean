@@ -6,6 +6,7 @@ blocks), resolving their constant names, validating them (sorry, axioms, unsafe)
 and reading goals out of the info trees.
 -/
 import Lean
+import EurekaEngine.AxiomAudit
 import EurekaEngine.Compat
 import EurekaEngine.Util
 import EurekaEngine.Frontend
@@ -121,7 +122,8 @@ where
       match synDeclOf cmdIndex cmd stx with
       | some d => #[d]
       | none => #[]
-    else if stx.getKind.toString.endsWith "lemma" && stx.getNumArgs == 2 then
+    else if stx.getKind.toString.endsWith "lemma" && stx.getNumArgs == 2 &&
+        stx[1].getNumArgs ≥ 4 && stx[1][0].getAtomVal == "lemma" then
       match synDeclOf cmdIndex cmd stx with
       | some d => #[d]
       | none => #[]
@@ -159,17 +161,19 @@ def isAuxiliaryName (env : Environment) (n : Name) : Bool :=
         s == "mk.injEq" || s == "mk.inj" || s == "mk.sizeOf_spec"
     | _ => false)
 
-/-- Qualify a written declaration name in its command scope. -/
-private def qualifyDeclName (ns written : Name) : Name :=
-  if `_root_ |>.isPrefixOf written then written.replacePrefix `_root_ .anonymous
-  else ns ++ written
-
-/-- The constant a declaration defines, by its written name and namespace, if it exists. -/
-def resolveByName (env : Environment) (currNamespace : Name) (d : SynDecl) : Option Name := do
+/-- Look up a command's public name before its private spelling. -/
+def resolveWrittenDeclFrom? (cmd : CmdInfo) (d : SynDecl) (contains : Name → Bool)
+    (scope : Name := cmd.currNamespace) :
+    Option Name := do
   let short ← d.shortName?
-  let base := qualifyDeclName currNamespace short
-  let candidates := [base, mkPrivateName env base]
-  candidates.find? fun c => env.contains c
+  let base := qualifyDeclName scope short
+  let candidates := [base, mkPrivateName cmd.envAfter base]
+  candidates.find? contains
+
+/-- The constant introduced by this command under the declaration's written name. -/
+def resolveWrittenDecl? (cmd : CmdInfo) (d : SynDecl) (scope : Name := cmd.currNamespace) :
+    Option Name :=
+  resolveWrittenDeclFrom? cmd d cmd.newConsts.contains scope
 
 /-- The constant a declaration defines, by declaration ranges (auto-named instances). -/
 def resolveByRanges (p : Processed) (cmd : CmdInfo) (d : SynDecl) : IO (Option Name) := do
@@ -199,21 +203,65 @@ structure Decl where
   userName : Name
   /-- The environment holding the constant: the command's, or the side environment of an `example`. -/
   env : Environment
+  /-- Named declarations emitted together by this command, when it emits several. -/
+  commandDeclarations : Array Name := #[]
+  /-- Auxiliaries owned by this member of a command that emits several declarations. -/
+  commandAuxiliaries? : Option (Array Name) := none
+  /-- The declaration was recovered from command elaboration rather than the parsed source. -/
+  generated : Bool := false
+
+private def declarationOwner? (owners : Std.HashSet Name) (name : Name) : Option Name :=
+  if owners.contains name then some name
+  else
+    match name with
+    | .anonymous => none
+    | .str parent _ | .num parent _ => declarationOwner? owners parent
+
+def Decl.withCommandDeclarations (decls : Array Decl) : Array Decl := Id.run do
+  if decls.size ≤ 1 then return decls
+  let some first := decls[0]? | return decls
+  let names := decls.filterMap (·.name?)
+  let owners := Std.HashSet.ofArray names
+  let auxiliaries := first.cmd.newConsts.foldl (init := ({} : Std.HashMap Name (Array Name)))
+    fun index name =>
+      if let some owner := declarationOwner? owners name then
+        if owner == name then index
+        else index.alter owner fun group => some ((group.getD #[]).push name)
+      else index
+  return decls.map fun d => { d with
+    commandDeclarations := names
+    commandAuxiliaries? := d.name?.map (fun name => auxiliaries[name]?.getD #[]) }
+
+/-- Only consider positions written in the macro invocation. -/
+def invocationRange (cmd : CmdInfo) (stx : Syntax) : Option (Nat × Nat) := do
+  let .original .. := stx.getHeadInfo | none
+  let some (.original ..) := stx.getTailInfo? | none
+  let start ← stx.getPos?
+  let stop ← stx.getTailPos?
+  guard (cmd.startPos.idx ≤ start.idx && start.idx < stop.idx && stop.idx ≤ cmd.endPos.idx)
+  return (start.idx, stop.idx)
 
 /-- All declarations of a processed file, with resolved names, in source order. -/
 def collectDecls (p : Processed) : IO (Array Decl) := do
   let fm := p.inputCtx.fileMap
   let mut out := #[]
   for cmd in p.cmds do
-    for d in declsInCommand cmd.index cmd.stx do
+    let written := declsInCommand cmd.index cmd.stx
+    let resolve : SynDecl → Option Name :=
+      if written.size ≤ 1 then fun d => resolveWrittenDecl? cmd d
+      else
+        let names := Std.HashSet.ofArray cmd.newConsts
+        fun d => resolveWrittenDeclFrom? cmd d names.contains
+    let mut decls := #[]
+    for d in written do
       if d.kind == "example" then
         let pos := fm.toPosition (d.core.getPos?.getD d.startPos)
         let userName := Name.mkSimple s!"_example_{pos.line}_{pos.column}"
         match cmd.exampleEnv? with
-        | some (n, env) => out := out.push { syn := d, cmd, name? := some n, userName, env }
-        | none => out := out.push { syn := d, cmd, name? := none, userName, env := cmd.envAfter }
+        | some (n, env) => decls := decls.push { syn := d, cmd, name? := some n, userName, env }
+        | none => decls := decls.push { syn := d, cmd, name? := none, userName, env := cmd.envAfter }
         continue
-      let name? ← match resolveByName cmd.envAfter cmd.currNamespace d with
+      let name? ← match resolve d with
         | some n => pure (some n)
         | none => resolveByRanges p cmd d
       let userName ← match name? with
@@ -223,7 +271,8 @@ def collectDecls (p : Processed) : IO (Array Decl) := do
           pure <| match d.shortName? with
             | some s => qualifyDeclName cmd.currNamespace s
             | none => Name.mkSimple s!"_decl_{pos.line}_{pos.column}"
-      out := out.push { syn := d, cmd, name?, userName, env := cmd.envAfter }
+      decls := decls.push { syn := d, cmd, name?, userName, env := cmd.envAfter }
+    out := out ++ Decl.withCommandDeclarations decls
   return out
 
 /-- Theorem-or-everything view used by `names`/`indices` selection. -/
@@ -231,7 +280,7 @@ def Decl.selectable (d : Decl) (theoremsOnly : Bool) : Bool :=
   !theoremsOnly || d.syn.isTheorem
 
 /-- The syntactic name of a declaration before elaboration (for selection): namespace plus
-the written name, `_root_` honoured. Instances without a name get `_instance_<line>`. -/
+the written name, `_root_` honoured. Instances without a name get `_instance_<line>_<column>`. -/
 def syntacticName (fm : FileMap) (currNamespace : Name) (d : SynDecl) : Name :=
   match d.shortName? with
   | some short => qualifyDeclName currNamespace short
@@ -249,35 +298,99 @@ structure Selection where
 
 def Selection.isActive (s : Selection) : Bool := s.names?.isSome || s.indices?.isSome
 
-/-- Resolve a selection against the declarations found by a parse-only pass.
-Returns the selected command indices and the selected names, or a user error. -/
-def resolveSelection (sel : Selection) (decls : Array (SynDecl × Name)) :
-    Except String (Std.HashSet Nat × Array Name) := do
-  let pool := decls.filter fun (d, _) => !sel.theoremsOnly || d.isTheorem
-  let mut chosen : Array (SynDecl × Name) := #[]
-  if let some names := sel.names? then
-    for n in names do
-      let target := n.toName
-      let exact := pool.filter fun (_, full) => full == target
-      let found := if exact.isEmpty then pool.filter (fun (_, full) => nameEndsWith full target) else exact
-      if found.isEmpty then
-        throw s!"No declaration named '{n}' found"
-      if found.size > 1 then
-        let cands := ", ".intercalate (found.map (toString ·.2)).toList
+structure ResolvedSelection where
+  /-- Sorted byte offsets of declaration starts in the processed source. -/
+  declarationStarts : Array Nat
+
+def ResolvedSelection.includesStart (selection : ResolvedSelection) (start : RawPos) : Bool :=
+  selection.declarationStarts.binSearchContains start.idx (· < ·)
+
+def ResolvedSelection.includes (selection : ResolvedSelection) (d : SynDecl) : Bool :=
+  selection.includesStart d.startPos
+
+private abbrev NameMatches := List (Nat × Name)
+
+private structure DeclarationNameMatches where
+  exact : Std.HashMap Name NameMatches
+  rendered : Std.HashMap String NameMatches
+  suffix : Std.HashMap Name NameMatches
+
+/-- Enumerate nonempty suffixes without conflating numeric and quoted string components. -/
+private def selectionSuffixes : Name → Array Name
+  | .anonymous => #[]
+  | .str parent last =>
+    (selectionSuffixes parent).map (fun suffix => .str suffix last) |>.push (.str .anonymous last)
+  | .num parent last =>
+    (selectionSuffixes parent).map (fun suffix => .num suffix last) |>.push (.num .anonymous last)
+
+private def recordNameMatch [BEq α] [Hashable α] (groups : Std.HashMap α NameMatches)
+    (key : α) (index : Nat) (name : Name) : Std.HashMap α NameMatches := Id.run do
+  let some entries := groups[key]? | return groups
+  if let (previous, _) :: _ := entries then
+    if previous == index then return groups
+  -- Prepend so a large ambiguous group can be collected in linear time.
+  return groups.insert key ((index, name) :: entries)
+
+private def indexDeclarationNames (names : Array String) (targets : Array Name)
+    (pool : Array ((SynDecl × Name) × Nat)) (reportedNames : Std.HashMap Nat Name) :
+    DeclarationNameMatches := Id.run do
+  let mut exact : Std.HashMap Name NameMatches :=
+    targets.foldl (fun groups key => groups.insert key []) (Std.HashMap.emptyWithCapacity targets.size)
+  let mut rendered : Std.HashMap String NameMatches :=
+    names.foldl (fun groups key => groups.insert key []) (Std.HashMap.emptyWithCapacity names.size)
+  let mut suffix := exact
+  for ((decl, written), index) in pool do
+    -- When both aliases match at the same priority, report the elaborated name.
+    for name in reportedNames[decl.startPos.idx]?.toArray.push written do
+      exact := recordNameMatch exact name index name
+      rendered := recordNameMatch rendered name.toString index name
+      let unscoped := name.eraseMacroScopes
+      let keys := if unscoped.isAnonymous then #[unscoped] else selectionSuffixes unscoped
+      for key in keys do
+        suffix := recordNameMatch suffix key index name
+  return { exact, rendered, suffix }
+
+/-- Resolve names and indices against the source order. Reported names add selectors for the
+same declarations. Return input indices so declarations can share a source position. -/
+def resolveSelectionIndices (sel : Selection) (decls : Array (SynDecl × Name))
+    (reportedNames : Std.HashMap Nat Name := {}) (deferName : Name → Bool := fun _ => false) :
+    Except String (Array Nat) := do
+  let pool := decls.zipIdx.filter fun ((d, _), _) => !sel.theoremsOnly || d.isTheorem
+  let mut chosen := #[]
+  if let some names := sel.names?.filter (!·.isEmpty) then
+    let targets := names.map String.toName
+    let lookup := indexDeclarationNames names targets pool reportedNames
+    for (n, target) in names.zip targets do
+      let exact := lookup.exact[target]?.getD []
+      -- The rendered keys of hygienic names can contain numeric Name components.
+      let rendered := if exact.isEmpty then lookup.rendered[n]?.getD [] else exact
+      let found := if rendered.isEmpty then lookup.suffix[target]?.getD [] else rendered
+      match found with
+      | [(index, _)] => chosen := chosen.push index
+      | _ =>
+        if deferName target then continue
+        if found.isEmpty then
+          throw s!"No declaration named '{n}' found"
+        let cands := ", ".intercalate (found.reverse.map (toString ·.2))
         throw s!"Ambiguous name '{n}': matches {cands}"
-      chosen := chosen.push found[0]!
   if let some idxs := sel.indices? then
     for i in idxs do
       let j : Int := if i < 0 then (pool.size : Int) + i else i
       if j < 0 || j ≥ pool.size then
         throw s!"Index {i} out of range: the file has {pool.size} selectable declarations"
-      chosen := chosen.push pool[j.toNat]!
-  let cmds := chosen.foldl (fun (s : Std.HashSet Nat) (d, _) => s.insert d.cmdIndex) {}
-  return (cmds, chosen.map (·.2))
+      chosen := chosen.push pool[j.toNat]!.2
+  return chosen.qsort
 
-/-- Parse-only pass listing declarations with their syntactic names. -/
-def scanDecls (base : BaseEnv) (cfg : ProcessConfig) (content : String) : IO (Array (SynDecl × Name)) := do
-  let p ← process base { cfg with elaborate := false, skipProofs := .none } content
+/-- Resolve selectors to the positions used by source-based editing and elaboration. -/
+def resolveSelection (sel : Selection) (decls : Array (SynDecl × Name))
+    (reportedNames : Std.HashMap Nat Name := {}) (deferName : Name → Bool := fun _ => false) :
+    Except String ResolvedSelection := do
+  let indices ← resolveSelectionIndices sel decls reportedNames deferName
+  let starts := (indices.map fun i => decls[i]!.1.startPos.idx).qsort
+  return { declarationStarts := starts }
+
+/-- List declarations from the parse-only pass with their syntactic names. -/
+def scannedDecls (p : Processed) : Array (SynDecl × Name) := Id.run do
   let fm := p.inputCtx.fileMap
   let mut out := #[]
   for cmd in p.cmds do
@@ -285,29 +398,47 @@ def scanDecls (base : BaseEnv) (cfg : ProcessConfig) (content : String) : IO (Ar
       out := out.push (d, syntacticName fm cmd.currNamespace d)
   return out
 
-/-- Set up the selection: pre-scan when needed and build the `skipProofs` predicate. -/
-def applySelection (base : BaseEnv) (cfg : ProcessConfig) (content : String) (sel : Selection) :
-    EngineM (ProcessConfig × Option (Std.HashSet Nat)) := do
-  if !sel.isActive then return (cfg, none)
-  let decls ← tryIO (scanDecls base cfg content)
-  match resolveSelection sel decls with
+structure PreparedSelection where
+  config : ProcessConfig
+  selected? : Option ResolvedSelection := none
+  scanned? : Option (Array (SynDecl × Name)) := none
+
+def SynDecl.isAnonymousInstance (decl : SynDecl) : Bool :=
+  decl.kind == "instance" && decl.shortName?.isNone
+
+/-- Keep reported names keyed by source position so they cannot affect declaration indices. -/
+def reportedInstanceNames (decls : Array Decl) : Std.HashMap Nat Name :=
+  decls.foldl (init := {}) fun names decl =>
+    if decl.syn.isAnonymousInstance then names.insert decl.syn.startPos.idx decl.userName else names
+
+def PreparedSelection.resolve (prepared : PreparedSelection) (sel : Selection) (decls : Array Decl) :
+    EngineM (Option ResolvedSelection) := do
+  let some scanned := prepared.scanned? | return prepared.selected?
+  match resolveSelection sel scanned (reportedInstanceNames decls) with
   | .error e => userError e
-  | .ok (cmds, _) =>
-    return ({ cfg with skipProofs := .some fun i => !cmds.contains i }, some cmds)
+  | .ok selected => return some selected
 
 /-! ## Info trees -/
 
-/-- Fold over all info nodes with their context. -/
-partial def foldInfos (t : InfoTree) (f : ContextInfo → Info → α → α) (acc : α)
-    (ctx? : Option ContextInfo := none) : α :=
+private partial def foldInfoTree (t : InfoTree) (tacticContext : TacticInfo → β)
+    (f : ContextInfo → Info → List β → α → α) (acc : α)
+    (ctx? : Option ContextInfo) (tactics? : Option (List β)) : α :=
   match t with
-  | .context pctx t' => foldInfos t' f acc (pctx.mergeIntoOuter? ctx?)
+  | .context pctx t' => foldInfoTree t' tacticContext f acc (pctx.mergeIntoOuter? ctx?) tactics?
   | .node i cs =>
     let acc := match ctx? with
-      | some ctx => f ctx i acc
+      | some ctx => f ctx i (tactics?.getD []) acc
       | none => acc
-    cs.foldl (fun acc c => foldInfos c f acc ctx?) acc
+    let tactics? := match tactics?, i with
+      | some tactics, .ofTacticInfo tac => some (tacticContext tac :: tactics)
+      | _, _ => tactics?
+    cs.foldl (fun acc c => foldInfoTree c tacticContext f acc ctx? tactics?) acc
   | .hole _ => acc
+
+/-- Fold over all info nodes with their context. -/
+def foldInfos (t : InfoTree) (f : ContextInfo → Info → α → α) (acc : α)
+    (ctx? : Option ContextInfo := none) : α :=
+  foldInfoTree t id (fun ctx info _ => f ctx info) acc ctx? none
 
 /-- All `(ctx, info)` pairs of a command, in tree order. -/
 def allInfos (cmd : CmdInfo) : Array (ContextInfo × Info) :=
@@ -325,6 +456,25 @@ def termInfos (cmd : CmdInfo) : Array (ContextInfo × TermInfo) :=
     | (ctx, .ofTermInfo ti) => some (ctx, ti)
     | _ => none
 
+/-- Term infos with the final metavariable contexts of their enclosing tactics,
+ordered from the innermost tactic to the outermost. -/
+def termInfosWithTacticContexts (cmd : CmdInfo) :
+    Array (ContextInfo × TermInfo × List MetavarContext) :=
+  cmd.trees.foldl (fun acc tree => foldInfoTree tree (·.mctxAfter) (fun ctx info tactics acc =>
+    match info with
+    | .ofTermInfo ti => acc.push (ctx, ti, tactics)
+    | _ => acc) acc none (some [])) #[]
+
+open Meta in
+/-- A term's snapshot can predate assignments made by its enclosing tactic. -/
+def instantiateAtSite (expr : Expr) (tactics : List MetavarContext) : MetaM Expr := do
+  let resolved ← instantiateMVars expr
+  if !resolved.hasMVar then return resolved
+  for mctx in tactics do
+    let candidate ← withMCtx mctx (instantiateMVars expr)
+    if !candidate.hasMVar then return candidate
+  return resolved
+
 /-- Pretty-print goals as the goal panel does. -/
 def ppGoals (ctx : ContextInfo) (goals : List MVarId) (opts : Options := {}) : IO String := do
   if goals.isEmpty then return "no goals"
@@ -339,16 +489,20 @@ def ppGoalOf (ctx : ContextInfo) (lctx : LocalContext) (type : Expr) (opts : Opt
     let m ← Meta.mkFreshExprMVar type
     return trim (← Meta.ppGoal m.mvarId!).pretty
 
+private def narrowerTactic (pos : RawPos) (candidate current : TacticInfo) : Bool :=
+  let width (t : TacticInfo) := (t.stx.getTailPos?.getD pos).idx - pos.idx
+  width candidate < width current
+
 /-- Innermost tactic info whose range starts at `pos`. -/
-def tacticAt? (cmd : CmdInfo) (pos : RawPos) : Option (ContextInfo × TacticInfo) := Id.run do
+def tacticAt? (cmd : CmdInfo) (pos : RawPos) (visible : ContextInfo → Bool := fun _ => true) :
+    Option (ContextInfo × TacticInfo) := Id.run do
   let mut best : Option (ContextInfo × TacticInfo) := none
   for (ctx, ti) in tacticInfos cmd do
-    if ti.stx.getPos? == some pos then
+    if ti.stx.getPos? == some pos && visible ctx then
       match best with
       | none => best := some (ctx, ti)
       | some (_, b) =>
-        let w (t : TacticInfo) := (t.stx.getTailPos?.getD pos).idx - pos.idx
-        if w ti < w b then best := some (ctx, ti)
+        if narrowerTactic pos ti b then best := some (ctx, ti)
   return best
 
 /-- Innermost tactic info whose range contains `pos`. -/
@@ -381,42 +535,46 @@ def DeclReport.failed (r : DeclReport) : Bool :=
   r.hasErrors || r.usesSorry || !r.badAxioms.isEmpty || r.isUnsafe
 
 /-- Does the constant (or an auxiliary of it) use `sorry`? -/
-def constUsesSorry (env : Environment) (n : Name) (newConsts : Array Name) : Bool := Id.run do
+def constUsesSorry (env : Environment) (n : Name) (newConsts : Array Name)
+    (includeSynthetic : Bool := true) : Bool := Id.run do
+  let hasSorry (expr : Expr) :=
+    if includeSynthetic then expr.hasSorry else expr.hasNonSyntheticSorry
   let check (c : Name) : Bool :=
     match env.find? c with
-    | some ci => ci.type.hasSorry || ((constValue? ci).map (·.hasSorry)).getD false
+    | some ci => hasSorry ci.type || (constValue? ci).any hasSorry
     | none => false
   if check n then return true
   for c in newConsts do
     if n.isPrefixOf c && check c then return true
   return false
 
-/-- Axioms used by a constant, not descending into the constants in `stopAt` (permitted sorries). -/
-partial def collectAxiomsExcept (env : Environment) (n : Name) (stopAt : Array Name) : Array Name := Id.run do
-  let mut visited : Std.HashSet Name := {}
-  let mut axioms : Array Name := #[]
-  let mut stack : List Name := [n]
-  while !stack.isEmpty do
-    match stack with
-    | [] => break
-    | c :: rest =>
-      stack := rest
-      if visited.contains c then continue
-      visited := visited.insert c
-      if c != n && stopAt.contains c then continue
-      match env.find? c with
-      | some (.axiomInfo info) =>
-        axioms := axioms.push c
-        -- An assumption used in a proof can itself depend on another assumption.
-        if c != n then stack := info.type.getUsedConstants.toList ++ stack
-      | some ci =>
-        stack := ci.type.getUsedConstants.toList ++ stack
-        if let .inductInfo info := ci then
-          if isLocalConstant env c then stack := info.ctors ++ stack
-        if let some v := constValue? ci then
-          stack := v.getUsedConstants.toList ++ stack
-      | none => pure ()
-  return axioms
+/-- Auxiliaries owned by this declaration, excluding other named members of its command. -/
+def Decl.auxiliaryNames (d : Decl) : Array Name :=
+  match d.commandAuxiliaries? with
+  | some indexed => indexed
+  | none =>
+    match d.name? with
+    | none => #[]
+    | some n =>
+      if d.commandDeclarations.isEmpty then
+        d.cmd.newConsts.filter fun name => name != n && n.isPrefixOf name
+      else
+        let owners := (Std.HashSet.ofArray d.commandDeclarations).insert n
+        d.cmd.newConsts.filter fun name => name != n && declarationOwner? owners name == some n
+
+/-- Check the declaration and its auxiliaries. A named peer and its auxiliaries belong
+to that peer even when its name extends this declaration's name. -/
+def Decl.directlyUsesSorry (d : Decl) (includeSynthetic : Bool := true) : Bool :=
+  d.name?.any fun n => constUsesSorry d.env n d.auxiliaryNames includeSynthetic
+
+/-- Load proof bodies for module imports from before Lean exported axiom dependencies. -/
+def legacyAxiomImports? (p : Processed) : IO (Option Environment) := do
+  unless p.importEnv.header.isModule && Lean.version.major == 4 && Lean.version.minor < 30 do
+    return none
+  -- Keep the proof bodies in a separate audit environment with no elaborator extensions.
+  let imports := p.importEnv.allImportedModuleNames.map fun name =>
+    ({ module := name, importAll := true } : Import)
+  some <$> importModules imports {} 0 (level := .private)
 
 /-- Axioms used by a constant that are not allowed. `allowed` may contain glob patterns
 ending in `*`. -/
@@ -430,34 +588,47 @@ def disallowedAxioms (axioms : Array Name) (allowed : Array String) (allowedName
 standard set (glob patterns ending in `*` allowed); `skipNames` are not checked for sorries or
 axioms (permitted sorries). A declaration "has errors" when elaboration did not produce its
 constant, or the kernel rejected it (Lean then adds it as an axiom of itself). -/
-def reportDecls (_p : Processed) (decls : Array Decl) (extraAllowedAxioms : Array String := #[])
-    (skipNames : Array Name := #[]) (allowedNames : Array Name := #[]) : IO (Array DeclReport) := do
+def reportDecls (p : Processed) (decls : Array Decl) (extraAllowedAxioms : Array String := #[])
+    (skipNames : Array Name := #[]) (allowedNames : Array Name := #[])
+    (cancelTk? : Option IO.CancelToken := none)
+    (replay? : Option (Name → IO (Option ProofReplay)) := none) : IO (Array DeclReport) := do
+  checkCancellation cancelTk?
+  let auditedImports? ← if decls.isEmpty then pure none else legacyAxiomImports? p
   let mut out := #[]
+  let isPermitted (d : Decl) :=
+    d.syn.isTheorem && skipNames.any (nameEndsWith d.userName)
   -- Full names of the permitted declarations, so axiom collection stops at them.
   let stopAt := decls.filterMap fun d' =>
-    if skipNames.any (fun s => s == d'.userName || nameEndsWith d'.userName s) then d'.name? else none
+    if isPermitted d' then d'.name? else none
+  let mut auditCache := AxiomAuditCache.empty auditedImports? stopAt
   for d in decls do
+    checkCancellation cancelTk?
     if d.syn.kind == "example" then continue
     let env := d.env
-    let permitted := skipNames.any fun s => s == d.userName || nameEndsWith d.userName s
+    let permitted := isPermitted d
     match d.name? with
     | none =>
       -- The declaration produced no constant: it did not compile.
       out := out.push { decl := d, hasErrors := true, usesSorry := false, badAxioms := #[], isUnsafe := false }
     | some n =>
-      let axioms := if permitted then #[] else collectAxiomsExcept env n stopAt
+      let mut axioms := #[]
+      unless permitted do
+        let (result, nextCache) ← auditCache.audit env n cancelTk? replay?
+        axioms := result
+        auditCache := nextCache
       -- A non-axiom that is its own axiom was rejected by the kernel and added as an axiom.
       let isAxiomDecl := match env.find? n with
         | some (.axiomInfo _) => true
         | _ => false
       let hasErrors := d.cmd.aborted?.isSome || (!isAxiomDecl && axioms.contains n)
-      let usesSorry := !permitted && (axioms.contains ``sorryAx || constUsesSorry env n d.cmd.newConsts)
+      let usesSorry := !permitted && (axioms.contains ``sorryAx || d.directlyUsesSorry)
       let badAxioms := disallowedAxioms axioms extraAllowedAxioms allowedNames
       let badAxioms := badAxioms.filter fun a => a != ``sorryAx && a != n
       let isUnsafe := match env.find? n with
         | some ci => ci.isUnsafe
         | none => false
       out := out.push { decl := d, hasErrors, usesSorry, badAxioms, isUnsafe }
+  checkCancellation cancelTk?
   return out
 
 /-- Does the file use the banned `open private` command? -/
@@ -481,43 +652,152 @@ def validationMessages (reports : Array DeclReport) : Array String := Id.run do
 
 /-! ## Goals at sorries and errors -/
 
-/-- `-:L:C: info: unsolved goals at sorry:\n…` for each sorry, and
-`-:L:C: info: unsolved goals at error:\n…` for each error. -/
-def goalInfos (p : Processed) (onlyCmds : Option (Std.HashSet Nat) := none) : IO (Array String) := do
-  let fm := p.inputCtx.fileMap
+private structure SorryGoal where
+  ctx : ContextInfo
+  pos : RawPos
+  render : IO String
+
+private def termSorryGoal (ctx : ContextInfo) (info : TermInfo) : Option SorryGoal := do
+  guard <| info.stx.isOfKind ``Parser.Term.sorry
+  let pos ← info.stx.getPos?
+  let render := match info.expectedType? with
+    | some ty => ppGoalOf ctx info.lctx ty
+    | none => pure ""
+  return { ctx, pos, render }
+
+private def renderGoalSnapshots (renders : List (IO String))
+    (cancelTk? : Option IO.CancelToken) : IO String := do
+  let mut seen : Std.HashSet String := {}
+  let mut snapshots := []
+  let mut fallback := none
+  for render in renders do
+    checkCancellation cancelTk?
+    let goals ← render
+    if fallback.isNone then fallback := some goals
+    if goals.isEmpty || goals == "no goals" || seen.contains goals then continue
+    seen := seen.insert goals
+    snapshots := goals :: snapshots
+  return if snapshots.isEmpty then fallback.getD "" else String.intercalate "\n\n" snapshots.reverse
+
+private structure ErrorTactic where
+  ctx : ContextInfo
+  tactic : TacticInfo
+  parents : List TacticInfo
+
+private structure ErrorSite where
+  pos : Position
+  reportedGoals : List MessageData := []
+  tactics : List ErrorTactic := []
+
+private def remainingGoalText (message : MessageData) : IO String := do
+  let text ← message.toString
+  let heading := "unsolved goals\n"
+  return if text.startsWith heading then rtrim (byteSlice text heading.utf8ByteSize text.utf8ByteSize) else ""
+
+private def errorReplays (tactics : List ErrorTactic) : List ErrorTactic := Id.run do
+  let first :: rest@(_ :: _) := tactics | return tactics
+  -- Replaying tactics such as `all_goals` admit each failing goal during error recovery.
+  -- Read the nearest shared caller's context before Lean admits any leftover goals.
+  let parent? := first.parents.find? fun caller => rest.all fun entry =>
+    entry.parents.any fun parent => parent.goalsBefore == caller.goalsBefore && parent.stx == caller.stx
+  let some caller := parent? | return tactics
+  let recovered := tactics.filter fun entry => entry.tactic.goalsBefore.head?.any fun goal =>
+    (caller.mctxAfter.eAssignment.find? goal).any Expr.isSyntheticSorry
+  return if recovered.isEmpty then tactics else recovered
+
+private def commandGoalInfos (cmd : CmdInfo) (fm : FileMap)
+    (visible : RawPos → Bool) (owners? : Option (Std.HashSet Name))
+    (cancelTk? : Option IO.CancelToken) (out : Array String) : IO (Array String) := do
+  let visibleContext (ctx : ContextInfo) := owners?.all fun owners => ctx.parentDecl?.all owners.contains
+  let location (ctx : ContextInfo) (pos : RawPos) :=
+    Name.num ((owners?.bind fun _ => ctx.parentDecl?).getD .anonymous) pos.idx
+  let mut out := out
+  let mut errorOrder : Array Nat := #[]
+  let mut errors : Std.HashMap Nat ErrorSite := {}
+  for message in cmd.messages do
+    checkCancellation cancelTk?
+    if message.severity != .error then continue
+    let pos := fm.ofPosition message.pos
+    if !visible pos then continue
+    let previous := errors[pos.idx]?
+    let reportsRemaining := message.data.kind == `Tactic.unsolvedGoals
+    if previous.isSome && !reportsRemaining then continue
+    if previous.isNone then
+      errorOrder := errorOrder.push pos.idx
+    let site := previous.getD { pos := message.pos }
+    let site := if reportsRemaining then { site with reportedGoals := message.data :: site.reportedGoals } else site
+    errors := errors.insert pos.idx site
+  let mut tacticPositions : Std.HashSet Name := {}
+  let mut tacticSorries : Array SorryGoal := #[]
+  let mut termSorries : Array SorryGoal := #[]
+  let trackParents := if errorOrder.isEmpty then none else some []
+  let infos := cmd.trees.foldl (fun acc tree =>
+    foldInfoTree tree id (fun ctx info parents acc => acc.push (ctx, info, parents))
+      acc none trackParents) (#[] : Array (ContextInfo × Info × List TacticInfo))
+  for (ctx, info, parents) in infos do
+    checkCancellation cancelTk?
+    match info with
+    | .ofTacticInfo tactic =>
+      let some pos := tactic.stx.getPos? | continue
+      tacticPositions := tacticPositions.insert (location ctx pos)
+      if tactic.stx.isOfKind ``Parser.Tactic.tacticSorry then
+        tacticSorries := tacticSorries.push { ctx, pos, render := ppGoals ctx tactic.goalsBefore }
+      if let some site := errors[pos.idx]? then
+        if !visibleContext ctx then continue
+        let entry : ErrorTactic := { ctx, tactic, parents }
+        let mut updated := [entry]
+        if let some best := site.tactics.head? then
+          let previous := best.tactic
+          if !narrowerTactic pos tactic previous then
+            if tactic.stx.getKind != previous.stx.getKind || narrowerTactic pos previous tactic then continue
+            -- One tactic syntax can be elaborated separately for several goals.
+            updated := entry :: site.tactics
+        errors := errors.insert pos.idx { site with tactics := updated }
+    | .ofTermInfo term =>
+      if let some goal := termSorryGoal ctx term then
+        termSorries := termSorries.push goal
+    | _ => pure ()
+  let mut sorrySites : Array (Name × RawPos) := #[]
+  let mut sorryRenders : Std.HashMap Name (List (IO String)) := {}
+  -- A term-level `sorry` nested in the `sorry` tactic shares its position.
+  let standaloneTermSorries :=
+    termSorries.filter fun goal => !tacticPositions.contains (location goal.ctx goal.pos)
+  for goal in tacticSorries ++ standaloneTermSorries do
+    checkCancellation cancelTk?
+    if !visible goal.pos || !visibleContext goal.ctx then continue
+    let key := location goal.ctx goal.pos
+    let group := sorryRenders[key]?
+    if group.isNone then
+      sorrySites := sorrySites.push (key, goal.pos)
+    sorryRenders := sorryRenders.insert key (goal.render :: group.getD [])
+  for (key, pos) in sorrySites do
+    checkCancellation cancelTk?
+    let lc := fm.toPosition pos
+    let goals ← renderGoalSnapshots (sorryRenders.getD key []).reverse cancelTk?
+    out := out.push s!"-:{lc.line}:{lc.column}: info: unsolved goals at sorry:\n{goals}"
+  for offset in errorOrder do
+    checkCancellation cancelTk?
+    let some site := errors[offset]? | continue
+    let reported ← renderGoalSnapshots (site.reportedGoals.reverse.map remainingGoalText) cancelTk?
+    let goals ← if !reported.isEmpty then pure reported else
+      let renders := (errorReplays site.tactics).reverse.map fun entry =>
+        ppGoals entry.ctx entry.tactic.goalsBefore
+      renderGoalSnapshots renders cancelTk?
+    let goals := if goals == "no goals" then "" else goals
+    out := out.push s!"-:{site.pos.line}:{site.pos.column}: info: unsolved goals at error:\n{goals}"
+  return out
+
+/-- Report the distinct goal states for each location with a sorry or tactic error. -/
+def goalInfos (p : Processed) (onlyCmds : Option (Std.HashSet Nat) := none)
+    (visible : RawPos → Bool := fun _ => true) (owners? : Option (Std.HashSet Name) := none)
+    (cancelTk? : Option IO.CancelToken := none) : IO (Array String) := do
   let mut out := #[]
   for cmd in p.cmds do
+    checkCancellation cancelTk?
     if let some only := onlyCmds then
       if !only.contains cmd.index then continue
-    let mut seen : Std.HashSet Nat := {}
-    -- Tactic sorries first (the `sorry` tactic expands to `exact sorry`, whose term we skip).
-    for (ctx, ti) in tacticInfos cmd do
-      if ti.stx.isOfKind ``Parser.Tactic.tacticSorry then
-        let some pos := ti.stx.getPos? | continue
-        if seen.contains pos.idx then continue
-        seen := seen.insert pos.idx
-        let goals ← ppGoals ctx ti.goalsBefore
-        let lc := fm.toPosition pos
-        out := out.push s!"-:{lc.line}:{lc.column}: info: unsolved goals at sorry:\n{goals}"
-    for (ctx, ti) in termInfos cmd do
-      if ti.stx.isOfKind ``Parser.Term.sorry then
-        let some pos := ti.stx.getPos? | continue
-        -- A term-level `sorry` nested in the `sorry` tactic shares its position.
-        if seen.contains pos.idx || (tacticAt? cmd pos).isSome then continue
-        seen := seen.insert pos.idx
-        let goals ← match ti.expectedType? with
-          | some ty => ppGoalOf ctx ti.lctx ty
-          | none => pure ""
-        let lc := fm.toPosition pos
-        out := out.push s!"-:{lc.line}:{lc.column}: info: unsolved goals at sorry:\n{goals}"
-    for m in cmd.messages do
-      if m.severity != .error then continue
-      let pos := fm.ofPosition m.pos
-      let goals ← match tacticAt? cmd pos with
-        | some (ctx, ti) => ppGoals ctx ti.goalsBefore
-        | none => pure ""
-      let goals := if goals == "no goals" then "" else goals
-      out := out.push s!"-:{m.pos.line}:{m.pos.column}: info: unsolved goals at error:\n{goals}"
+    out ← commandGoalInfos cmd p.inputCtx.fileMap visible owners? cancelTk? out
+  checkCancellation cancelTk?
   return out
 
 end EurekaEngine

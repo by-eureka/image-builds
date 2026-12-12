@@ -17,24 +17,21 @@ import EurekaEngine.Worker
 
 open Lean EurekaEngine EurekaEngine.Worker
 
-def main (argv : List String) : IO UInt32 := do
-  let wargs := parseArgs argv {}
-  let headerText := (← IO.getEnv "ENGINE_IMPORTS").map (·.replace "\\n" "\n") |>.getD wargs.headerText
-  Lean.initSearchPath (← Lean.findSysroot)
-  if argv.head? == some "--strict-request" then
-    let some milliseconds := (argv[1]?.bind String.toNat?)
-      | throw <| IO.userError "missing strict-import deadline"
-    let line ← StrictProcess.readOwnedRequest milliseconds.toUInt32
-    let base : BaseEnv := { name := wargs.name, headerText, imports := #[], env := ← Lean.mkEmptyEnvironment }
-    handle base line (← IO.getStdout) none
+def main (argv : List String) : IO Unit := do
+  let deadline ← IO.ofExcept (strictDeadline? argv)
+  let wargs := configuredArgs argv (← IO.getEnv "ENGINE_IMPORTS")
+  match deadline with
+  | some 0 => exitStrictWorker 124
+  | some milliseconds =>
+    let out ← StrictProcess.openReplyStream
+    let line ← StrictProcess.readOwnedRequest milliseconds
+    Lean.initSearchPath (← Lean.findSysroot)
+    let base : BaseEnv := { name := wargs.name, headerText := wargs.headerText, imports := #[], env := ← Lean.mkEmptyEnvironment }
+    handle base line out none
     exitStrictWorker 0
-    return 0
-  unsafe Lean.enableInitializersExecution
-  let t0 ← IO.monoMsNow
-  let imports ← configuredImports headerText (← IO.getStderr)
-  let env ← importModulesCompat imports {}
-  let base : BaseEnv := { name := wargs.name, headerText, imports, env }
-  let elapsed := (← IO.monoMsNow) - t0
-  serve base elapsed (← IO.getStdin) (← IO.getStdout)
-  -- Do not wait for sleeping request deadline threads after stdin closes.
-  IO.Process.exit 0
+  | none =>
+    let sysroot ← Lean.findSysroot
+    Lean.initSearchPath sysroot
+    serveWarm wargs (← IO.getStdin) (← IO.getStdout) (← IO.getStderr) (some sysroot)
+    -- Do not wait for tasks started during elaboration after stdin closes.
+    IO.Process.exit 0

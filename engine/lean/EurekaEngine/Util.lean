@@ -54,6 +54,14 @@ abbrev EngineM := ExceptT Fatal IO
 def userError (msg : String) : EngineM α := throw (.user msg)
 def internalError (msg : String) : EngineM α := throw (.internal msg)
 
+/-- The IO error marker used when a Lean request's cancel token fires. -/
+def timeoutMarker := "__eureka_timeout__"
+
+def checkCancellation (cancelTk? : Option IO.CancelToken) : IO Unit := do
+  if let some token := cancelTk? then
+    if ← token.isSet then
+      throw (IO.userError timeoutMarker)
+
 /-- Run an `IO` action, turning `IO` errors into internal errors. -/
 def tryIO (x : IO α) : EngineM α := do
   match ← (x.toBaseIO : BaseIO (Except IO.Error α)) with
@@ -112,11 +120,14 @@ def nat (args : Json) (k : String) (d : Nat) : EngineM Nat := do
     | _ => invalid k "Nat"
   | some _ => invalid k "Nat"
 
-def float (args : Json) (k : String) (d : Float) : EngineM Float := do
+def readFloat (args : Json) (k : String) (d : Float) : Except Fatal Float :=
   match field? args k with
-  | none => return d
-  | some (.num n) => return n.toFloat
-  | some _ => invalid k "Float"
+  | none => .ok d
+  | some (.num n) => .ok n.toFloat
+  | some _ => .error (.user s!"invalid args: {k}: Float expected")
+
+def float (args : Json) (k : String) (d : Float) : EngineM Float :=
+  liftExcept (readFloat args k d)
 
 def strList? (args : Json) (k : String) : EngineM (Option (Array String)) := do
   match field? args k with
@@ -192,6 +203,15 @@ end Args
 def sliceStr (s : String) (b e : RawPos) : String :=
   byteSlice s b.idx e.idx
 
+/-- Hash syntax without positions, as in Lean's structural equality.
+The map still compares the complete syntax, including raw and pre-resolved identifiers. -/
+partial def syntaxStructureHash : Syntax → UInt64
+  | .missing => 0
+  | .atom _ value => mixHash 1 (hash value)
+  | .ident _ _ name _ => mixHash 2 (hash name)
+  | .node _ kind args =>
+    args.foldl (fun acc arg => mixHash acc (syntaxStructureHash arg)) (mixHash 3 (hash kind))
+
 /-- The source text covered by a syntax node (without leading/trailing whitespace). -/
 def stxText (src : String) (stx : Syntax) : String :=
   match stx.getPos?, stx.getTailPos? with
@@ -218,15 +238,17 @@ def formatMessage (m : Message) : IO String := do
   let s := formatPosMessage "-" m.pos m.endPos (severityKind m.severity) str
   return if s.endsWith "\n" then s else s ++ "\n"
 
-/-- Sort messages into the three buckets. -/
-def bucketMessages (msgs : Array Message) : IO Msgs := do
+/-- Format messages in order, checking cancellation between lazy diagnostics. -/
+def bucketMessages (msgs : Array Message) (cancelTk? : Option IO.CancelToken := none) : IO Msgs := do
   let mut out : Msgs := {}
   for m in msgs do
+    checkCancellation cancelTk?
     let s ← formatMessage m
     out := match m.severity with
       | .error => out.error s
       | .warning => out.warning s
       | .information => out.info s
+  checkCancellation cancelTk?
   return out
 
 /-- Current wall-clock milliseconds. -/
@@ -235,6 +257,11 @@ def nowMs : IO Nat := IO.monoMsNow
 /-- Strip a `_private.<module>.0.` prefix. -/
 def userFacingName (n : Name) : Name :=
   (privateToUserName? n).getD n
+
+/-- Qualify a written declaration name in its command scope. -/
+def qualifyDeclName (ns written : Name) : Name :=
+  if `_root_ |>.isPrefixOf written then written.replacePrefix `_root_ .anonymous
+  else ns ++ written
 
 /-- Does `n` end with the components of `suffix`? (`Foo.bar` ends with `bar`.) -/
 partial def nameEndsWith (n suffix : Name) : Bool :=
@@ -266,6 +293,16 @@ def sourceLineEndings (original output : String) : String := Id.run do
       lines := lines.push (if crlf && lines.size + 1 < edited.size then line ++ "\r" else line)
   return String.intercalate "\n" lines.toList
 
+/-- Group a tactic script without changing its layout, comments, or literals. -/
+def parenthesizeTacticScript (script : String) : String :=
+  s!"(\n{script}\n)"
+
+/-- Render a terminal candidate in a position that expects one tactic. -/
+def terminalScript (tac : String) : String :=
+  if tac.contains '\n' || tac.contains ';' || (tac.splitOn "--").length > 1 then
+    parenthesizeTacticScript tac
+  else tac
+
 /-- Indentation (number of leading spaces) of the line containing byte position `p`. -/
 def lineIndent (src : String) (p : RawPos) : Nat := Id.run do
   let fm := FileMap.ofString src
@@ -294,16 +331,136 @@ structure Edit where
   text : String
 deriving Repr, Inhabited
 
+/-- Edits in source order, keeping the earliest edit when ranges overlap. -/
+def orderedEdits (edits : Array Edit) : Array Edit := Id.run do
+  let mut kept := #[]
+  let mut stop := 0
+  for edit in edits.qsort (fun a b => a.start < b.start || (a.start == b.start && a.stop < b.stop)) do
+    if edit.start < stop then continue
+    kept := kept.push edit
+    stop := edit.stop
+  return kept
+
+/-- Map a surviving source position through edits in the order returned by `orderedEdits`. -/
+def editedPosition? (edits : Array Edit) (pos : Nat) : Option Nat := Id.run do
+  let mut shifted := pos
+  for edit in edits do
+    if pos < edit.start then break
+    if pos < edit.stop then return none
+    shifted := shifted + edit.text.utf8ByteSize - (edit.stop - edit.start)
+  return some shifted
+
+/-- A value indexed by its source range, with its original elaboration order. -/
+structure LocatedInfo (α : Type) where
+  start : Nat
+  stop : Nat
+  order : Nat
+  info : α
+
+namespace LocatedInfo
+
+def index (infos : Array α) (rangeOf : α → Option (RawPos × RawPos)) : Array (LocatedInfo α) :=
+  (infos.zipIdx.filterMap fun (info, order) => do
+    let (start, stop) ← rangeOf info
+    return { start := start.idx, stop := stop.idx, order, info }).qsort (fun a b => a.start < b.start)
+
+def ofSyntax (infos : Array α) (syntaxOf : α → Syntax) : Array (LocatedInfo α) :=
+  index infos fun info => do
+    let stx := syntaxOf info
+    return (← stx.getPos?, ← stx.getTailPos?)
+
+/-- Find snapshots in a written range, retaining their original elaboration order. -/
+def within (infos : Array (LocatedInfo α)) (begin stop : Nat) (containEnd := true) :
+    Array (LocatedInfo α) := Id.run do
+  let mut low := 0
+  let mut high := infos.size
+  while low < high do
+    let middle := low + (high - low) / 2
+    let some info := infos[middle]? | break
+    if info.start < begin then low := middle + 1 else high := middle
+  let mut contained := #[]
+  for i in [low:infos.size] do
+    let some info := infos[i]? | break
+    if stop < info.start then break
+    if !containEnd || info.stop ≤ stop then contained := contained.push info
+  return contained.qsort (fun a b => a.order < b.order)
+
+end LocatedInfo
+
+/-- The union of inclusive source ranges, stored as sorted disjoint spans. -/
+structure SourceRangeIndex where
+  private mk ::
+  spans : Array (RawPos × RawPos)
+
+def SourceRangeIndex.ofRanges (ranges : Array (RawPos × RawPos)) : SourceRangeIndex := Id.run do
+  let mut disjoint := #[]
+  for (start, stop) in ranges.qsort (fun a b => a.1.idx < b.1.idx) do
+    if stop.idx < start.idx then continue
+    if let some (previousStart, previousStop) := disjoint.back? then
+      if start.idx ≤ previousStop.idx then
+        let endPos := if previousStop.idx < stop.idx then stop else previousStop
+        disjoint := disjoint.set! (disjoint.size - 1) (previousStart, endPos)
+        continue
+    disjoint := disjoint.push (start, stop)
+  return ⟨disjoint⟩
+
+def SourceRangeIndex.contains (index : SourceRangeIndex) (pos : RawPos) : Bool :=
+  index.spans.binSearchContains (pos, pos) (fun before after => before.2.idx < after.1.idx)
+
 /-- Apply non-overlapping edits (any order) to `src`. Overlapping edits keep the earliest. -/
 def applyEdits (src : String) (edits : Array Edit) : String := Id.run do
-  let sorted := edits.qsort (fun a b => a.start < b.start || (a.start == b.start && a.stop < b.stop))
   let mut out := ""
   let mut cur := 0
-  for e in sorted do
-    if e.start < cur then continue
+  for e in orderedEdits edits do
     out := out ++ byteSlice src cur e.start ++ e.text
     cur := e.stop
   out := out ++ byteSlice src cur src.utf8ByteSize
   return out
+
+/-! ## Persistent maps -/
+
+universe u v w
+
+private unsafe def foldMapNodeChanges {α : Type u} {β : Type v} {σ : Type w}
+    [BEq α] [Hashable α] (before : PHashMap α β)
+    (visit : σ → α → Option β → β → σ) (oldNode newNode : PersistentHashMap.Node α β)
+    (result : σ) : σ := Id.run do
+  if ptrEq oldNode newNode then return result
+  let add acc key value := visit acc key (before.find? key) value
+  let scan node acc := ({ root := node } : PHashMap α β).foldl add acc
+  let .entries oldEntries := oldNode | return scan newNode result
+  let .entries newEntries := newNode | return scan newNode result
+  let mut result := result
+  for i in [:newEntries.size] do
+    let entry := newEntries[i]!
+    let previous := oldEntries[i]?.getD .null
+    if ptrEq previous entry then continue
+    match entry, previous with
+    | .entry key value, _ => result := add result key value
+    | .ref current, .ref old => result := foldMapNodeChanges before visit old current result
+    -- A collision can turn one entry into a subtree with old and new keys.
+    | .ref current, _ => result := scan current result
+    | .null, _ => continue
+  return result
+
+private unsafe def foldMapEntryChangesFast {α : Type u} {β : Type v} {σ : Type w}
+    [BEq α] [Hashable α] (before after : PHashMap α β) (initial : σ)
+    (visit : σ → α → Option β → β → σ) : σ :=
+  foldMapNodeChanges before visit before.root after.root initial
+
+/-- Fold over entries in the new map with their previous values. The visitor must leave
+the accumulator unchanged for equal old and new values, so shared nodes can be skipped. -/
+@[implemented_by foldMapEntryChangesFast]
+def foldMapEntryChanges {α : Type u} {β : Type v} {σ : Type w} [BEq α] [Hashable α]
+    (before after : PHashMap α β) (initial : σ)
+    (visit : σ → α → Option β → β → σ) : σ :=
+  after.foldl (fun acc key value => visit acc key (before.find? key) value) initial
+
+/-- Keys added to a persistent map, in the traversal order of the new map.
+The compiled implementation skips identical immutable nodes shared by the maps. -/
+def addedMapKeys {α : Type u} {β : Type v} [BEq α] [Hashable α]
+    (before after : PHashMap α β) : Array α :=
+  foldMapEntryChanges before after #[] fun keys name previous _ =>
+    if previous.isSome then keys else keys.push name
 
 end EurekaEngine

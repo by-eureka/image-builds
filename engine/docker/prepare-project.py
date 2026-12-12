@@ -14,12 +14,23 @@ import os
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 
 def run(cmd, **kw):
     print("+", " ".join(cmd), flush=True)
     subprocess.run(cmd, check=True, **kw)
+
+
+def fetch_cache_with_retry(command, env):
+    try:
+        run(command, env=env)
+    except subprocess.CalledProcessError:
+        # Retry in place so the downloader can reuse files from a partial transfer.
+        print("Mathlib cache download failed; retrying in 2 seconds", flush=True)
+        time.sleep(2)
+        run(command, env=env)
 
 
 def main():
@@ -60,7 +71,8 @@ def main():
             'git = "https://github.com/leanprover-community/mathlib4.git"\n'
             f'rev = "{a.mathlib_rev}"\n')
         (project / "EurekaEnv.lean").write_text("")
-        run(["lake", "update"])
+        # Resolve and validate the pinned dependencies before fetching their artifacts.
+        run(["lake", "update"], env={**os.environ, "MATHLIB_NO_CACHE_ON_UPDATE": "1"})
         mathlib_toolchain = (project / ".lake/packages/mathlib/lean-toolchain").read_text().strip()
         if mathlib_toolchain != toolchain:
             sys.exit(f"Mathlib {a.mathlib_rev} uses {mathlib_toolchain}, not {toolchain}")
@@ -111,10 +123,10 @@ def main():
         if fixed:
             print(f"umbrella {a.umbrella}: removed duplicate imports in {fixed} file(s)", flush=True)
     try:
-        run(["lake", "exe", "cache", "get"], env=env)
+        fetch_cache_with_retry(["lake", "exe", "cache", "get"], env)
     except subprocess.CalledProcessError:
         print("lake exe cache get failed; trying lake cache get", flush=True)
-        run(["lake", "cache", "get"], env=env)
+        fetch_cache_with_retry(["lake", "cache", "get"], env)
     if a.repo_url:
         # Build the library's own modules (Mathlib comes from the cache).
         targets = [m for m in modules if m != "Mathlib"]

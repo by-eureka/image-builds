@@ -2,6 +2,7 @@
 !lean/
 !lean/**
 !docker/
+!docker/apt-install.sh
 !docker/entrypoint.sh
 !docker/prepare-project.py
 !docker/Dockerfile.env
