@@ -203,6 +203,15 @@ end Args
 def sliceStr (s : String) (b e : RawPos) : String :=
   byteSlice s b.idx e.idx
 
+/-- Hash syntax without positions, as in Lean's structural equality.
+The map still compares the complete syntax, including raw and pre-resolved identifiers. -/
+partial def syntaxStructureHash : Syntax → UInt64
+  | .missing => 0
+  | .atom _ value => mixHash 1 (hash value)
+  | .ident _ _ name _ => mixHash 2 (hash name)
+  | .node _ kind args =>
+    args.foldl (fun acc arg => mixHash acc (syntaxStructureHash arg)) (mixHash 3 (hash kind))
+
 /-- The source text covered by a syntax node (without leading/trailing whitespace). -/
 def stxText (src : String) (stx : Syntax) : String :=
   match stx.getPos?, stx.getTailPos? with
@@ -341,6 +350,63 @@ def editedPosition? (edits : Array Edit) (pos : Nat) : Option Nat := Id.run do
     shifted := shifted + edit.text.utf8ByteSize - (edit.stop - edit.start)
   return some shifted
 
+/-- A value indexed by its source range, with its original elaboration order. -/
+structure LocatedInfo (α : Type) where
+  start : Nat
+  stop : Nat
+  order : Nat
+  info : α
+
+namespace LocatedInfo
+
+def index (infos : Array α) (rangeOf : α → Option (RawPos × RawPos)) : Array (LocatedInfo α) :=
+  (infos.zipIdx.filterMap fun (info, order) => do
+    let (start, stop) ← rangeOf info
+    return { start := start.idx, stop := stop.idx, order, info }).qsort (fun a b => a.start < b.start)
+
+def ofSyntax (infos : Array α) (syntaxOf : α → Syntax) : Array (LocatedInfo α) :=
+  index infos fun info => do
+    let stx := syntaxOf info
+    return (← stx.getPos?, ← stx.getTailPos?)
+
+/-- Find snapshots in a written range, retaining their original elaboration order. -/
+def within (infos : Array (LocatedInfo α)) (begin stop : Nat) (containEnd := true) :
+    Array (LocatedInfo α) := Id.run do
+  let mut low := 0
+  let mut high := infos.size
+  while low < high do
+    let middle := low + (high - low) / 2
+    let some info := infos[middle]? | break
+    if info.start < begin then low := middle + 1 else high := middle
+  let mut contained := #[]
+  for i in [low:infos.size] do
+    let some info := infos[i]? | break
+    if stop < info.start then break
+    if !containEnd || info.stop ≤ stop then contained := contained.push info
+  return contained.qsort (fun a b => a.order < b.order)
+
+end LocatedInfo
+
+/-- The union of inclusive source ranges, stored as sorted disjoint spans. -/
+structure SourceRangeIndex where
+  private mk ::
+  spans : Array (RawPos × RawPos)
+
+def SourceRangeIndex.ofRanges (ranges : Array (RawPos × RawPos)) : SourceRangeIndex := Id.run do
+  let mut disjoint := #[]
+  for (start, stop) in ranges.qsort (fun a b => a.1.idx < b.1.idx) do
+    if stop.idx < start.idx then continue
+    if let some (previousStart, previousStop) := disjoint.back? then
+      if start.idx ≤ previousStop.idx then
+        let endPos := if previousStop.idx < stop.idx then stop else previousStop
+        disjoint := disjoint.set! (disjoint.size - 1) (previousStart, endPos)
+        continue
+    disjoint := disjoint.push (start, stop)
+  return ⟨disjoint⟩
+
+def SourceRangeIndex.contains (index : SourceRangeIndex) (pos : RawPos) : Bool :=
+  index.spans.binSearchContains (pos, pos) (fun before after => before.2.idx < after.1.idx)
+
 /-- Apply non-overlapping edits (any order) to `src`. Overlapping edits keep the earliest. -/
 def applyEdits (src : String) (edits : Array Edit) : String := Id.run do
   let mut out := ""
@@ -350,5 +416,51 @@ def applyEdits (src : String) (edits : Array Edit) : String := Id.run do
     cur := e.stop
   out := out ++ byteSlice src cur src.utf8ByteSize
   return out
+
+/-! ## Persistent maps -/
+
+universe u v w
+
+private unsafe def foldMapNodeChanges {α : Type u} {β : Type v} {σ : Type w}
+    [BEq α] [Hashable α] (before : PHashMap α β)
+    (visit : σ → α → Option β → β → σ) (oldNode newNode : PersistentHashMap.Node α β)
+    (result : σ) : σ := Id.run do
+  if ptrEq oldNode newNode then return result
+  let add acc key value := visit acc key (before.find? key) value
+  let scan node acc := ({ root := node } : PHashMap α β).foldl add acc
+  let .entries oldEntries := oldNode | return scan newNode result
+  let .entries newEntries := newNode | return scan newNode result
+  let mut result := result
+  for i in [:newEntries.size] do
+    let entry := newEntries[i]!
+    let previous := oldEntries[i]?.getD .null
+    if ptrEq previous entry then continue
+    match entry, previous with
+    | .entry key value, _ => result := add result key value
+    | .ref current, .ref old => result := foldMapNodeChanges before visit old current result
+    -- A collision can turn one entry into a subtree with old and new keys.
+    | .ref current, _ => result := scan current result
+    | .null, _ => continue
+  return result
+
+private unsafe def foldMapEntryChangesFast {α : Type u} {β : Type v} {σ : Type w}
+    [BEq α] [Hashable α] (before after : PHashMap α β) (initial : σ)
+    (visit : σ → α → Option β → β → σ) : σ :=
+  foldMapNodeChanges before visit before.root after.root initial
+
+/-- Fold over entries in the new map with their previous values. The visitor must leave
+the accumulator unchanged for equal old and new values, so shared nodes can be skipped. -/
+@[implemented_by foldMapEntryChangesFast]
+def foldMapEntryChanges {α : Type u} {β : Type v} {σ : Type w} [BEq α] [Hashable α]
+    (before after : PHashMap α β) (initial : σ)
+    (visit : σ → α → Option β → β → σ) : σ :=
+  after.foldl (fun acc key value => visit acc key (before.find? key) value) initial
+
+/-- Keys added to a persistent map, in the traversal order of the new map.
+The compiled implementation skips identical immutable nodes shared by the maps. -/
+def addedMapKeys {α : Type u} {β : Type v} [BEq α] [Hashable α]
+    (before after : PHashMap α β) : Array α :=
+  foldMapEntryChanges before after #[] fun keys name previous _ =>
+    if previous.isSome then keys else keys.push name
 
 end EurekaEngine

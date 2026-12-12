@@ -62,6 +62,36 @@ def selection : IO Unit := do
   match resolveSelection named instances (aliases.insert 11 `Root.instValue) with
   | .error "Ambiguous name 'instValue': matches Root.instValue, Scoped.instValue, Other.instValue" => pure ()
   | _ => throw <| IO.userError "ambiguous generated names must identify all matching declarations"
+
+def indexedNameSelection : IO Unit := do
+  let generated := Lean.addMacroScope `Fixture `Macro.«lemma.part» 42
+  let numeric := Name.num `Numbers 1
+  let decls := #[entry 2 21 `Source.«lemma.part», entry 3 31 `Numbers.«1», entry 4 41 numeric]
+  let reported := ({} : Std.HashMap Nat Name).insert 21 generated
+  let names := #[numeric.toString, "1", "«1»", generated.toString, "«lemma.part»"]
+  let selected ← IO.ofExcept (resolveSelectionIndices { names? := some names } decls reported)
+  unless selected == #[0, 0, 1, 2, 2] do
+    throw <| IO.userError s!"quoted, numeric, or hygienic selectors picked the wrong declarations: {selected}"
+
+  let collisions := decls.push (entry 2 21 `Other.«lemma.part»)
+  let selection : Selection := { names? := some #["«lemma.part»"] }
+  match resolveSelectionIndices selection collisions reported with
+  | .error actual =>
+    unless actual == s!"Ambiguous name '«lemma.part»': matches {generated}, {generated}" do
+      throw <| IO.userError actual
+  | .ok indices => throw <| IO.userError s!"declarations with a shared position were collapsed: {indices}"
+  let deferred ← IO.ofExcept (resolveSelectionIndices
+    { selection with names? := some #["missing", "«lemma.part»", "«1»"] } collisions reported
+    (fun name => name == `missing || name == `«lemma.part»))
+  unless deferred == #[1] do
+    throw <| IO.userError s!"failed to defer missing and ambiguous names: {deferred}"
+
+  let anonymousAlias := Lean.addMacroScope `Fixture .anonymous 42
+  let anonymous ← IO.ofExcept (resolveSelectionIndices { names? := some #[""] } decls
+    (reported.insert 21 anonymousAlias))
+  unless anonymous == #[0] do
+    throw <| IO.userError s!"failed to match a normalized anonymous name: {anonymous}"
+
 def reportedInstanceSelection (base : BaseEnv) : IO Unit := do
   let header := "import Init\nclass Weight where\n  value : Nat\n"
   let leftBody := "instance : Weight := by\n  have spare : True := trivial\n  exact ⟨7⟩\n"

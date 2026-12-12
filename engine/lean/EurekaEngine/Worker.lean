@@ -72,6 +72,10 @@ private def handleWithWatchdog (watchdog : Deadline.Watchdog) (base : BaseEnv) (
     | .error error =>
       respond out id error.toJson
       return
+  let milliseconds := (timeout * 1000).toUInt32
+  if milliseconds == 0 then
+    respond out id (deadlineError timeout).toJson
+    return
   let strict := (args.getObjValAs? Bool "ignore_imports").toOption == some false
   if strict then
     if let some run := runStrict? then
@@ -82,7 +86,7 @@ private def handleWithWatchdog (watchdog : Deadline.Watchdog) (base : BaseEnv) (
   let response ← match Tools.find? tool with
     | none => pure (responseLine id (Fatal.toJson (.user s!"Unknown tool: {tool}")))
     | some run => do
-      let (tk, encoded) ← watchdog.withTimeout (timeout * 1000).toUInt32 fun tk => do
+      let (tk, encoded) ← watchdog.withTimeout milliseconds fun tk => do
         let outcome ← (do
           let base ← if strict then do
             match ← (CommonArgs.parse args).run with
@@ -121,7 +125,10 @@ private def loadConfiguredEnvironment (args : WorkerArgs) (err : IO.FS.Stream) :
     err.putStrLn (← m.toString)
   if diagnostics.hasErrors then
     throw <| IO.userError "could not load worker import header"
-  return { name := args.name, headerText := args.headerText, imports := Elab.headerToImports header, env }
+  let simpExtensions ← importedSimpExtensions
+  return {
+    name := args.name, headerText := args.headerText, imports := Elab.headerToImports header
+    env, simpExtensions }
 
 /-- Announce the loaded environment, then handle requests until EOF. -/
 def serve (base : BaseEnv) (importMs : Nat) (stdin out : IO.FS.Stream)
@@ -132,7 +139,7 @@ def serve (base : BaseEnv) (importMs : Nat) (stdin out : IO.FS.Stream)
     out.flush
     repeat
       let line ← stdin.getLine
-      if line.isEmpty then return
+      unless line.endsWith "\n" do return
       let line := rtrim line
       if line.isEmpty then continue
       try

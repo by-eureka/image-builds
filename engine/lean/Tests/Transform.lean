@@ -542,6 +542,47 @@ def normalization (env : Environment) : IO Unit := do
   let badTarget := Json.mkObj [("content", toJson source), ("target", toJson "def")]
   let .error (.user _) ← (theorem2lemma base badTarget none).run | throw <| IO.userError "invalid target accepted"
 
+def normalizationNotationCancellation (env : Environment) : IO Unit := do
+  let base ← initBase env
+  let base ← loadStrictHeaders base {} #["import Lean\n"]
+  IO.FS.withTempDir fun dir => do
+    let source := "import Lean\nopen Lean PrettyPrinter.Delaborator\n" ++
+      "def ExpansionTarget (n : Nat) : Nat := n\n" ++
+      "@[delab app.ExpansionTarget] def traceExpansion : Delab := do\n" ++
+      "  let some n := ← Meta.getNatValue? (← SubExpr.getExpr).appArg! | failure\n" ++
+      s!"  let dir : System.FilePath := {reprStr dir.toString}\n" ++
+      "  IO.FS.writeFile (dir / toString n) \"started\"\n" ++
+      "  if n == 0 then\n" ++
+      "    for _ in [0:5000] do\n" ++
+      "      if ← (dir / \"resume\").pathExists then break\n" ++
+      "      IO.sleep 2\n" ++
+      "  let name := mkIdent `ExpansionTarget\n" ++
+      "  let literal := Syntax.mkNumLit (toString n)\n" ++
+      "  `($name:ident $literal:num)\n" ++
+      "namespace TracedNotation\nscoped prefix:max \"◇ \" => ExpansionTarget\n" ++
+      "end TracedNotation\nopen scoped TracedNotation\n" ++
+      "def values : List Nat := [◇ 0, ◇ 1]\n"
+    let args := Json.mkObj [("content", toJson source), ("ignore_imports", toJson false),
+      ("normalizations", toJson #["expand_scoped_notations"]),
+      ("timeout_seconds", toJson (0.125 : Float))]
+    let token ← IO.CancelToken.new
+    let watcher ← IO.asTask (prio := .dedicated) do
+      for _ in [0:5000] do
+        if ← (dir / "0").pathExists then
+          token.set
+          IO.FS.writeFile (dir / "resume") ""
+          return true
+        IO.sleep 2
+      IO.FS.writeFile (dir / "resume") ""
+      return false
+    let result ← (normalize base args (some token)).run.toBaseIO
+    unless ← IO.ofExcept (← IO.wait watcher) do
+      throw <| IO.userError "normalization did not start rendering the first scoped notation"
+    if ← (dir / "1").pathExists then
+      throw <| IO.userError "normalization rendered another scoped notation after cancellation"
+    let .error (.runtime "lean worker timeout after 0.125s" (some "LeanTimeout")) ←
+      IO.ofExcept result | throw <| IO.userError "normalization did not return the deadline error"
+
 def normalizationNameScopes (env : Environment) : IO Unit := do
   let base ← initBase env
   let source := "import Init\nnamespace Values\ndef gift : Nat × Nat := (7, 9)\n" ++

@@ -21,6 +21,7 @@ def main (argv : List String) : IO Unit := do
   let deadline ← IO.ofExcept (strictDeadline? argv)
   let wargs := configuredArgs argv (← IO.getEnv "ENGINE_IMPORTS")
   match deadline with
+  | some 0 => exitStrictWorker 124
   | some milliseconds =>
     let out ← StrictProcess.openReplyStream
     let line ← StrictProcess.readOwnedRequest milliseconds

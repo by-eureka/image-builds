@@ -1,7 +1,7 @@
 {
  "verify_proof": {
   "title": "Verify Proof",
-  "details": "Validate a candidate Lean theorem and check that it conforms to the given formal statement.",
+  "details": "Validate a candidate Lean theorem and check that it conforms to the given formal statement. Structure declarations preserve field defaults, including inherited values and the syntax of default tactics. A default value left with a `sorry` can be filled. With `use_def_eq=true`, Lean can verify equivalent default value expressions by reduction.",
   "description": "validate a Lean proof against a formal statement",
   "cli_output": {
    "mode": "json_stdout",
@@ -157,6 +157,13 @@
     "type": "string",
     "description": "Processed Lean code",
     "details": "The Lean code that was actually processed. May differ from input if `ignore_imports=true` caused header injection."
+   },
+   {
+    "name": "source_map",
+    "type": "dict",
+    "optional": true,
+    "description": "Body coordinates after import substitution",
+    "details": "Present when the default header replaced the input header. The same Lean body starts at `input` in the request and at `content` in the processed result. Each position has a 1-based `line` and a 0-based `column` counted in Unicode characters. Positions before the body in the processed header cannot be mapped to the input."
    },
    {
     "name": "lean_messages",
@@ -318,22 +325,29 @@
     "details": "The Lean code that was actually processed. May differ from input if `ignore_imports=true` caused header injection."
    },
    {
+    "name": "source_map",
+    "type": "dict",
+    "optional": true,
+    "description": "Body coordinates after import substitution",
+    "details": "Present when the default header replaced the input header. The same Lean body starts at `input` in the request and at `content` in the processed result. Each position has a 1-based `line` and a 0-based `column` counted in Unicode characters. Positions before the body in the processed header cannot be mapped to the input."
+   },
+   {
     "name": "lean_messages",
     "type": "dict",
     "description": "Messages from Lean compiler",
-    "details": "Messages from the Lean compiler with `errors`, `warnings`, and `infos` lists.\nErrors here indicate invalid Lean code (syntax errors, type errors, etc.); an empty `errors` list means the code compiles.\n\nIf the tool allows declaration selection and a `names`/`indices` selection is given, elaboration is skipped for the proofs of unselected declarations, so this field reflects only the selected declarations and is otherwise incomplete."
+    "details": "Messages from the Lean compiler with `errors`, `warnings`, and `infos` lists.\nErrors here indicate invalid Lean code (syntax errors, type errors, etc.); an empty `errors` list means the code compiles.\n\nWhen you use `names` or `indices`, the response shows diagnostics from the selected proofs and other elaborated commands. Dependency proof findings appear in `tool_messages`."
    },
    {
     "name": "tool_messages",
     "type": "dict",
     "description": "Messages from check tool",
-    "details": "Messages from the check tool with `errors`, `warnings`, and `infos` lists.\n\nValidation findings — uses of `sorry`, disallowed axioms, or unsafe definitions — are reported as warnings here. Use [`verify_proof`](verify_proof.md) to treat them as errors.\n\nIf the tool allows declaration selection and a `names`/`indices` selection is given, elaboration is skipped for the proofs of unselected declarations, so this field reflects only the selected declarations and is otherwise incomplete."
+    "details": "Messages from the check tool with `errors`, `warnings`, and `infos` lists.\n\nWhen a tactic runs on several goals at the same source location, `infos` reports the distinct goal states together. When a proof ends with open goals, the diagnostic reports the goals that remain at the end of the proof.\n\nValidation findings — uses of `sorry`, disallowed axioms, or unsafe definitions — are reported as warnings here. Use [`verify_proof`](verify_proof.md) to treat them as errors.\n\nWhen you use `names` or `indices`, warnings for a selected declaration include findings from the proofs it depends on. Goal diagnostics use locations in the selected proofs."
    },
    {
     "name": "failed_declarations",
     "type": "list",
     "description": "Declaration names that failed validation",
-    "details": "List of declaration names that have compilation or validation errors. A full-file check includes named declarations emitted by command macros. These are declarations that do not compile, use `sorry`, use disallowed axioms, etc. A name that conflicts with an imported or earlier declaration is reported here. Use the location in `lean_messages.errors` to find the rejected declaration. A file-level validation finding (e.g. use of `open private`) marks every declaration in the file as failed.\n\nIf the tool allows declaration selection and a `names`/`indices` selection is given, elaboration is skipped for the proofs of unselected declarations, so this field reflects only the selected declarations and is otherwise incomplete."
+    "details": "List of declaration names that have compilation or validation errors. A full-file check includes named declarations emitted by command macros. These are declarations that do not compile, use `sorry`, use disallowed axioms, etc. A name that conflicts with an imported or earlier declaration is reported here. Use the location in `lean_messages.errors` to find the rejected declaration. A file-level validation finding (e.g. use of `open private`) marks every declaration in the file as failed.\n\nWhen you use `names` or `indices`, a selected declaration also fails if a proof it depends on is incomplete or uses a disallowed axiom. The checker skips unrelated theorem bodies."
    },
    {
     "name": "timings",
@@ -346,7 +360,7 @@
  "extract_theorems": {
   "title": "Extract Theorems",
   "deprecated": "`extract_theorems` is deprecated and will be removed in a future release. Use [`extract_decls`](extract_decls.md) instead, which supports all declaration kinds (def, theorem, lemma, abbrev, instance, structure, etc.).",
-  "details": "Split a file containing one or more theorems into smaller units, each containing a single theorem along with any required dependencies.",
+  "details": "Split a file containing one or more theorems into smaller units, each containing a single theorem along with any required dependencies. The returned source keeps custom commands that leave scoped notation active, run an attribute or export command, register a declaration alias, or change a rule directly in the default simp set or an imported named simp set. It includes declarations targeted by those commands.",
   "description": "split file into separate theorems with dependencies (deprecated — use extract_decls)",
   "cli_output": {
    "mode": "multiple_files",
@@ -471,6 +485,13 @@
     "details": "The Lean code that was actually processed. May differ from input if `ignore_imports=true` caused header injection."
    },
    {
+    "name": "source_map",
+    "type": "dict",
+    "optional": true,
+    "description": "Body coordinates after import substitution",
+    "details": "Present when the default header replaced the input header. The same Lean body starts at `input` in the request and at `content` in the processed result. Each position has a 1-based `line` and a 0-based `column` counted in Unicode characters. Positions before the body in the processed header cannot be mapped to the input."
+   },
+   {
     "name": "lean_messages",
     "type": "dict",
     "description": "Messages from Lean compiler",
@@ -486,7 +507,7 @@
     "name": "documents",
     "type": "dict",
     "description": "Theorem names mapped to self-contained documents",
-    "details": "Dictionary mapping theorem names to self-contained Lean code documents. Each key is a theorem name, and the value is a self-contained breakdown of the theorem, including a content field containing that theorem plus all dependencies it needs (imports, definitions, etc.). The source includes declarations needed to introduce namespaces used by opens in commands, terms, and tactics. It also includes inferred instances used when elaborating the source, such as inside a `guard_expr` tactic. The type and value dependency lists describe the elaborated declaration. If Lean rejects a declaration because its name is already in use, its document includes the source and diagnostic, an empty `type`, and null type hashes. With elaboration, named declarations emitted by command macros appear under their resolved names. Generated names use their qualified spelling and a numbered suffix when needed. Their declaration and signature fields render the expanded declaration. Source positions and standalone content use the original macro invocation. Diagnostics shared by several declarations remain in lean_messages."
+    "details": "Dictionary mapping theorem names to self-contained Lean code documents. Each key is a theorem name, and the value is a self-contained breakdown of the theorem, including a content field containing that theorem plus all dependencies it needs (imports, definitions, etc.). The source includes declarations that introduce namespaces used by opens in commands, terms, and tactics. Declarations named by a term-local open list, hiding clause, or renaming clause are included even if the proof body never refers to them. The source also includes inferred instances used during elaboration, such as in a `guard_expr` tactic. The type and value dependency lists describe the elaborated declaration. If Lean rejects a declaration because its name is already in use, its document includes the source and diagnostic, an empty `type`, and null type hashes. With elaboration, named declarations emitted by command macros appear under their resolved names. Generated names use their qualified spelling and a numbered suffix when needed. Their declaration and signature fields render the expanded declaration. Source positions and standalone content use the original macro invocation. Diagnostics shared by several declarations remain in lean_messages."
    },
    {
     "name": "timings",
@@ -498,7 +519,7 @@
  },
  "extract_decls": {
   "title": "Extract Declarations",
-  "details": "Split a file containing one or more declarations into smaller units, each containing a single declaration along with any required dependencies. This is the replacement for the deprecated [`extract_theorems`](extract_theorems.md) tool, and works for all declaration kinds (def, theorem, lemma, abbrev, instance, structure, etc.).\n\nTo build a dependency graph over a file without paying for the pretty-printed types, hashes, and self-contained declaration sources, two inputs trade completeness for speed. `dependencies_only=true` computes only each declaration's kind, position, and dependency lists. `elaborate=false` skips elaboration entirely and reports only the constants named in the source text.",
+  "details": "Split a file containing one or more declarations into smaller units, each containing a single declaration along with any required dependencies. This is the replacement for the deprecated [`extract_theorems`](extract_theorems.md) tool, and works for all declaration kinds (def, theorem, lemma, abbrev, instance, structure, etc.). The returned source keeps custom commands that leave scoped notation active, run an attribute or export command, register a declaration alias, or change a rule directly in the default simp set or an imported named simp set. It includes declarations targeted by those commands.\n\nTo build a dependency graph over a file without paying for the pretty-printed types, hashes, and self-contained declaration sources, two inputs trade completeness for speed. `dependencies_only=true` computes only each declaration's kind, position, and dependency lists. `elaborate=false` skips elaboration entirely and reports only the constants named in the source text.",
   "description": "split file into separate declarations with dependencies",
   "cli_output": {
    "mode": "multiple_files",
@@ -653,6 +674,13 @@
     "details": "The Lean code that was actually processed. May differ from input if `ignore_imports=true` caused header injection."
    },
    {
+    "name": "source_map",
+    "type": "dict",
+    "optional": true,
+    "description": "Body coordinates after import substitution",
+    "details": "Present when the default header replaced the input header. The same Lean body starts at `input` in the request and at `content` in the processed result. Each position has a 1-based `line` and a 0-based `column` counted in Unicode characters. Positions before the body in the processed header cannot be mapped to the input."
+   },
+   {
     "name": "lean_messages",
     "type": "dict",
     "description": "Messages from Lean compiler",
@@ -668,7 +696,7 @@
     "name": "documents",
     "type": "dict",
     "description": "Declaration names mapped to self-contained documents",
-    "details": "Dictionary mapping declaration names to self-contained Lean code documents. Each key is a declaration name, and the value is a self-contained breakdown of the declaration, including a content field containing that declaration plus all dependencies it needs (imports, definitions, etc.). The source includes declarations needed to introduce namespaces used by opens in commands, terms, and tactics. It also includes inferred instances used when elaborating the source, such as inside a `guard_expr` tactic. The type and value dependency lists describe the elaborated declaration. If Lean rejects a declaration because its name is already in use, its document includes the source and diagnostic, an empty `type`, and null type hashes. For anonymous declarations, use the returned key in `names`. An anonymous instance can also be selected by `_instance_<line>_<column>`. Lines start at 1 and columns at 0 in the processed source. With elaboration, named declarations emitted by command macros appear under their resolved names. Generated names use their qualified spelling and a numbered suffix when needed. Their declaration and signature fields render the expanded declaration. Source positions and standalone content use the original macro invocation. Diagnostics shared by several declarations remain in lean_messages."
+    "details": "Dictionary mapping declaration names to self-contained Lean code documents. Each key is a declaration name, and the value is a self-contained breakdown of the declaration, including a content field containing that declaration plus all dependencies it needs (imports, definitions, etc.). The source includes declarations that introduce namespaces used by opens in commands, terms, and tactics. Declarations named by a term-local open list, hiding clause, or renaming clause are included even if the proof body never refers to them. The source also includes inferred instances used during elaboration, such as in a `guard_expr` tactic. The type and value dependency lists describe the elaborated declaration. If Lean rejects a declaration because its name is already in use, its document includes the source and diagnostic, an empty `type`, and null type hashes. For anonymous declarations, use the returned key in `names`. An anonymous instance can also be selected by `_instance_<line>_<column>`. Lines start at 1 and columns at 0 in the processed source. With elaboration, named declarations emitted by command macros appear under their resolved names. Generated names use their qualified spelling and a numbered suffix when needed. Their declaration and signature fields render the expanded declaration. Source positions and standalone content use the original macro invocation. Diagnostics shared by several declarations remain in lean_messages."
    },
    {
     "name": "timings",
@@ -680,7 +708,7 @@
  },
  "extract_proof_states": {
   "title": "Extract Proof States",
-  "details": "Extract the tactic proof state at the end of each line of the given Lean code, as shown in a Lean editor's goal panel. A line can report several goals when a tactic runs on multiple branches. Trailing whitespace and comments can carry the last tactic's state. Lines with no tactic proof state are omitted.",
+  "details": "Extract the tactic proof state at the end of each line of the given Lean code, as shown in a Lean editor's goal panel. A line can report several goals when a tactic runs on multiple branches. Trailing whitespace and comments can carry the last tactic's state. A final newline creates an empty line where the outer proof may still have goals. Lines with no tactic proof state are omitted.",
   "description": "extract the proof state at each line of a proof",
   "cli_output": {
    "mode": "json_stdout",
@@ -694,7 +722,7 @@
   "python_example": "result = await axle.extract_proof_states(\n    content=\"import Mathlib\\ntheorem foo (n : Nat) : n + 0 = n := by\\n  induction n with\\n  | zero => rfl\\n  | succ k ih => simp\",\n    environment=\"lean-4.35.0\",\n    ignore_imports=True,  # Optional\n    timeout_seconds=120,   # Optional\n)\n\nfor state in result.proof_states:\n    print(f\"line {state.line}:\\n{state.proof_state}\")",
   "http_example": "curl --fail-with-body -sS \"$AXLE_API_URL/api/v1/extract_proof_states\" \\\n  -H \"Authorization: Bearer $AXLE_API_KEY\" -H \"Content-Type: application/json\" \\\n    -d '{\"content\": \"import Mathlib\\ntheorem foo (n : Nat) : n + 0 = n := by\\n  induction n with\\n  | zero => rfl\\n  | succ k ih => simp\", \"environment\": \"lean-4.35.0\"}' | jq",
   "example_summary": "Look at `proof_states` for line 2 to see the goal `n + 0 = n`. Lines 4 and 5 each report `no goals` after the corresponding induction case closes.",
-  "example_response": "{\n  \"content\": \"import Mathlib\\ntheorem foo (n : Nat) : n + 0 = n := by\\n  induction n with\\n  | zero => rfl\\n  | succ k ih => simp\\n\",\n  \"lean_messages\": {\n    \"errors\": [],\n    \"infos\": [],\n    \"warnings\": []\n  },\n  \"proof_states\": [\n    {\n      \"line\": 2,\n      \"proof_state\": \"n : ℕ\\n⊢ n + 0 = n\"\n    },\n    {\n      \"line\": 3,\n      \"proof_state\": \"n : ℕ\\n⊢ n + 0 = n\"\n    },\n    {\n      \"line\": 4,\n      \"proof_state\": \"no goals\"\n    },\n    {\n      \"line\": 5,\n      \"proof_state\": \"no goals\"\n    }\n  ],\n  \"tool_messages\": {\n    \"errors\": [],\n    \"infos\": [],\n    \"warnings\": []\n  },\n  \"truncated\": false\n}",
+  "example_response": "{\n  \"content\": \"import Mathlib\\ntheorem foo (n : Nat) : n + 0 = n := by\\n  induction n with\\n  | zero => rfl\\n  | succ k ih => simp\",\n  \"lean_messages\": {\n    \"errors\": [],\n    \"infos\": [],\n    \"warnings\": []\n  },\n  \"proof_states\": [\n    {\n      \"line\": 2,\n      \"proof_state\": \"n : ℕ\\n⊢ n + 0 = n\"\n    },\n    {\n      \"line\": 3,\n      \"proof_state\": \"n : ℕ\\n⊢ n + 0 = n\"\n    },\n    {\n      \"line\": 4,\n      \"proof_state\": \"no goals\"\n    },\n    {\n      \"line\": 5,\n      \"proof_state\": \"no goals\"\n    }\n  ],\n  \"tool_messages\": {\n    \"errors\": [],\n    \"infos\": [],\n    \"warnings\": []\n  },\n  \"truncated\": false\n}",
   "inputs": [
    {
     "name": "content",
@@ -760,7 +788,7 @@
     "name": "proof_states",
     "type": "list",
     "description": "Per-line proof states",
-    "details": "List of `{line, proof_state}` objects, one per line that has a tactic proof state, in file order. `line` is the 1-based line number in `content`. `proof_state` is the pretty-printed goal state at the end of that line — what an editor's goal panel shows with the cursor there.\n\nThe total size of this field is capped at 10,000,000 characters. When the cap is reached, proof states for the remaining lines are omitted, `truncated` is set to `true`, and a warning is added to `tool_messages`."
+    "details": "List of `{line, proof_state}` objects, one per line that has a tactic proof state, in file order. `line` is the 1-based line number in `content`. `proof_state` is the pretty-printed goal state at the end of that line. Comment and blank lines can share the same pending goal and report its text at different line numbers. After a nested proof closes, nearby blank and comment lines can show the enclosing goal. The worker uses the tactic spans produced by its Lean version's incremental elaborator.\n\nThe combined proof-state text, including repeated states, is capped at 10,000,000 characters. When the cap is reached, proof states for the remaining lines are omitted, `truncated` is set to `true`, and a warning is added to `tool_messages`."
    },
    {
     "name": "truncated",
@@ -772,7 +800,14 @@
     "name": "content",
     "type": "string",
     "description": "Processed Lean code",
-    "details": "The Lean code that was actually processed. May differ from input if `ignore_imports=true` caused header injection."
+    "details": "The Lean code used to look up proof states. Engine preserves LF and CRLF line endings, including a final newline when present. With `ignore_imports=true`, Engine may substitute the header."
+   },
+   {
+    "name": "source_map",
+    "type": "dict",
+    "optional": true,
+    "description": "Body coordinates after import substitution",
+    "details": "Present when the default header replaced the input header. The same Lean body starts at `input` in the request and at `content` in the processed result. Each position has a 1-based `line` and a 0-based `column` counted in Unicode characters. Positions before the body in the processed header cannot be mapped to the input."
    },
    {
     "name": "lean_messages",
@@ -796,7 +831,7 @@
  },
  "rename": {
   "title": "Rename Declarations",
-  "details": "Rename declarations and their references in Lean code. Rename can edit a declaration name written as an argument to a command macro. Declarations that share an argument require the same edit at that position. Uses of qualified export aliases follow the renamed declaration and keep any field projections. Names that match keywords or notation at the edit site are quoted. Hygienic term and tactic quotations retain their local bindings when captured declarations are renamed.",
+  "details": "Rename declarations and their references in Lean code. Rename can edit a declaration name written as an argument to a command macro. Declarations that share an argument require the same edit at that position. Uses of qualified export aliases follow the renamed declaration and keep any field projections. Rename updates explicit `open` member and hiding lists. An `open … renaming …` clause keeps its chosen aliases when a declaration moves into another namespace. Names that match keywords or notation at the edit site are quoted. Hygienic term and tactic quotations retain their local bindings when captured declarations are renamed.",
   "description": "rename declarations in Lean code",
   "cli_output": {
    "mode": "lean_stdout",
@@ -1214,7 +1249,7 @@
  },
  "merge": {
   "title": "Merge Lean Files",
-  "details": "Combine multiple Lean files into a single file. Merged duplicates retain their `simp` registrations in their source scopes. Explicit `simp` arguments and standalone `attribute [simp]` declarations keep their original rewrite statements when merging convertible theorems. Declarations emitted by one command macro invocation stay together. Matching invocations merge when one retains all completed proofs.",
+  "details": "Combine multiple Lean files into a single file. Merged duplicates retain their `simp` registrations in their source scopes. Explicit `simp` arguments and standalone `attribute [simp]` declarations keep their original rewrite statements when merging convertible theorems. Declarations emitted by one command macro invocation stay together. Matching invocations merge when one retains all completed proofs. Proof completeness is evaluated per declaration, including when one name prefixes another.",
   "description": "combine multiple Lean files into a single file",
   "cli_output": {
    "mode": "lean_stdout",
@@ -1350,7 +1385,7 @@
  },
  "simplify_theorems": {
   "title": "Simplify Theorems",
-  "details": "Simplify theorem proofs by removing unnecessary tactics and cleaning up code. Each accepted edit preserves the types of the affected declarations and the values of named definitions, including later callers in the file. Existing Lean errors can remain in the output. A generated theorem can be selected by name or index to simplify a proof written in its command macro invocation. Shared or generated proof syntax stays in place.",
+  "details": "Simplify theorem proofs by removing unnecessary tactics and cleaning up code. Each accepted edit preserves the types of affected declarations, the values of named definitions, and the completeness of finished proofs, including later callers in the file. Proofs can keep or shed existing nonstandard axiom dependencies. Existing Lean errors can remain in the output. A generated theorem can be selected by name or index to simplify a proof written in its command macro invocation. Shared or generated proof syntax stays in place.",
   "description": "simplify theorem proofs",
   "cli_output": {
    "mode": "lean_stdout",
@@ -1367,7 +1402,7 @@
   "sections": {
    "__inputs__": true,
    "__outputs__": true,
-   "Available Simplifications": "??? \"`remove_unused_tactics`\"\n    Removes tactics that don't contribute to the proof.\n\n    Both `by rfl <;> rfl` and `by skip; rfl` can simplify to `by rfl`. For example, `by skip /- note -/; rfl` becomes `by /- note -/ rfl`.\n\n??? \"`remove_unused_haves`\"\n    Removes unused `have` statements.\n\n    ```lean\n    theorem foo (a b : Nat) :\n        a ≤ a + b := by\n      have h : a + 0 ≤ a + b := by\n        apply Nat.add_le_add_left ;\n        exact Nat.zero_le _\n      simp\n    ```\n\n    In the above theorem, `h` is useless and should be removed.\n\n??? \"`rename_unused_vars`\"\n    Replaces an unused parameter name with `_`. For example, `theorem triv (arg : ℕ) : True := trivial` can become `theorem triv (_ : ℕ) : True := trivial`. Both versions accept a positional call such as `triv 0`.\n\n    If the submitted file calls `triv (arg := 0)`, the simplifier keeps the name `arg`. Other unused parameters can still be renamed.\n\n??? \"`apply_try_this`\"\n    Applies the suggestions tactics offer.\n\n    In `theorem foo (a : Nat) : a + 0 = a := by simp?`, the `simp?` reports `Try this: simp only [add_zero]`, and so is replaced by that.\n\n??? \"`apply_linter_hints`\"\n    Removes unused arguments reported by Lean's simp argument linter. The simplifier keeps comments around the argument and its comma, including in multiline lists.\n\n    In `theorem foo (a : Nat) : a + 0 = a := by simp [Nat.mul_one]`, the linter reports `Nat.mul_one` as unused and the simplifier removes it from the list.\n\n<!-- Not functional\n#### `simplify_have_exact`\n```\ntheorem h₁ : (5 : ℝ) ≤ Real.sqrt 26 := by\n  have h : 5 ≤ Real.sqrt 26 := by apply Real.le_sqrt_of_sq_le ; norm_num\n  exact h\n```\nIn `h₁`, the `have` statement, followed by `exact` is redundant. The goal can just be proved directly:\n```\ntheorem h₁ : (5 : ℝ) ≤ Real.sqrt 26 := by\n  apply Real.le_sqrt_of_sq_le ; norm_num\n```\nHowever, this causes problems with indentation and formatting that cannot be easily fixed, so this has been disabled for now.\n\n\n#### `remove_unnecessary_seq_focus`\n```\ntheorem h₁ : (5 : ℝ) ≤ Real.sqrt 26 := by\n  apply Real.le_sqrt_of_sq_le <;>\n  norm_num\n```\nIn `h₁`, the `<;>` sequence is bad style, and should be removed or replaced with `;`.\nHowever, in the following example, even though the linter generates the same warning, it is in fact unsound to replace `<;>` with `;`.\n```\ntheorem ref : 1 = 1 ∨ False := by\n  (try left <;>\n    try rfl)\n```\n-->\n\n\n<!--\n### Unsupported Features\n\n#### `remove_unnecessary_rw_simp_arg`\nIn `theorem triv : 1 = 1 := by simp [Nat.add_assoc]`, the `Nat.add_assoc` argument is unnecessary and can be removed.\n\nHowever, the linter is not always correct, which can sometimes result in the simplification being unsound.\n\n#### `replace_unnecessary_simpa`\nIt's generally seen as bad style to use `simpa` when `simp` would suffice. This generates the linter warning \"try 'simp' instead of 'simpa'\". However, this doesn't always work, and also I don't really see the benefit in this simplification.\n\n#### `remove_redundant_have`\n```\ntheorem duh (h : 1 + 4 = 5) : 1 = 1 := by\n  have h' : 1 + 4 = 5 := h\n  have h'' : 1 + 4 = 5 ∨ False := by left; exact h'\n  rfl\n```\nIn this theorem, `h'` is obvious -- it's the exact same as `h`, so we should remove it. However, this has not been implemented because it also requires renaming any occurrences of `h'`. This gets a little messy because we are now dealing with local variables, which are not unique (unlike global constants). Punting for now.\n\n-->",
+   "Available Simplifications": "??? \"`remove_unused_tactics`\"\n    Removes tactics that don't contribute to the proof.\n\n    Both `by rfl <;> rfl` and `by skip; rfl` can simplify to `by rfl`. Removing a standalone tactic also removes its empty line. A comment on that line keeps the proof's indentation. For example, `by skip /- note -/; rfl` becomes `by /- note -/ rfl`.\n\n??? \"`remove_unused_haves`\"\n    Removes unused `have` statements.\n\n    ```lean\n    theorem foo (a b : Nat) :\n        a ≤ a + b := by\n      have h : a + 0 ≤ a + b := by\n        apply Nat.add_le_add_left ;\n        exact Nat.zero_le _\n      simp\n    ```\n\n    In the above theorem, `h` is useless and should be removed.\n\n??? \"`rename_unused_vars`\"\n    Replaces an unused parameter name with `_`. For example, `theorem triv (arg : ℕ) : True := trivial` can become `theorem triv (_ : ℕ) : True := trivial`. Both versions accept a positional call such as `triv 0`.\n\n    If the submitted file calls `triv (arg := 0)`, the simplifier keeps the name `arg`. Other unused parameters can still be renamed.\n\n??? \"`apply_try_this`\"\n    Applies the suggestions tactics offer.\n\n    In `theorem foo (a : Nat) : a + 0 = a := by simp?`, the `simp?` reports `Try this: simp only [add_zero]`, and so is replaced by that.\n\n??? \"`apply_linter_hints`\"\n    Removes unused arguments reported by Lean's simp argument linter. The simplifier keeps comments around the argument and its comma, including in multiline lists.\n\n    In `theorem foo (a : Nat) : a + 0 = a := by simp [Nat.mul_one]`, the linter reports `Nat.mul_one` as unused and the simplifier removes it from the list.\n\n<!-- Not functional\n#### `simplify_have_exact`\n```\ntheorem h₁ : (5 : ℝ) ≤ Real.sqrt 26 := by\n  have h : 5 ≤ Real.sqrt 26 := by apply Real.le_sqrt_of_sq_le ; norm_num\n  exact h\n```\nIn `h₁`, the `have` statement, followed by `exact` is redundant. The goal can just be proved directly:\n```\ntheorem h₁ : (5 : ℝ) ≤ Real.sqrt 26 := by\n  apply Real.le_sqrt_of_sq_le ; norm_num\n```\nHowever, this causes problems with indentation and formatting that cannot be easily fixed, so this has been disabled for now.\n\n\n#### `remove_unnecessary_seq_focus`\n```\ntheorem h₁ : (5 : ℝ) ≤ Real.sqrt 26 := by\n  apply Real.le_sqrt_of_sq_le <;>\n  norm_num\n```\nIn `h₁`, the `<;>` sequence is bad style, and should be removed or replaced with `;`.\nHowever, in the following example, even though the linter generates the same warning, it is in fact unsound to replace `<;>` with `;`.\n```\ntheorem ref : 1 = 1 ∨ False := by\n  (try left <;>\n    try rfl)\n```\n-->\n\n\n<!--\n### Unsupported Features\n\n#### `remove_unnecessary_rw_simp_arg`\nIn `theorem triv : 1 = 1 := by simp [Nat.add_assoc]`, the `Nat.add_assoc` argument is unnecessary and can be removed.\n\nHowever, the linter is not always correct, which can sometimes result in the simplification being unsound.\n\n#### `replace_unnecessary_simpa`\nIt's generally seen as bad style to use `simpa` when `simp` would suffice. This generates the linter warning \"try 'simp' instead of 'simpa'\". However, this doesn't always work, and also I don't really see the benefit in this simplification.\n\n#### `remove_redundant_have`\n```\ntheorem duh (h : 1 + 4 = 5) : 1 = 1 := by\n  have h' : 1 + 4 = 5 := h\n  have h'' : 1 + 4 = 5 ∨ False := by left; exact h'\n  rfl\n```\nIn this theorem, `h'` is obvious -- it's the exact same as `h`, so we should remove it. However, this has not been implemented because it also requires renaming any occurrences of `h'`. This gets a little messy because we are now dealing with local variables, which are not unique (unlike global constants). Punting for now.\n\n-->",
    "__python__": true,
    "__cli__": true,
    "__http__": true,
@@ -1504,7 +1539,7 @@
  },
  "repair_proofs": {
   "title": "Repair Proofs",
-  "details": "Attempt to repair broken theorem proofs. Available repairs:\n\n- `insert_sorries` — append `sorry` to proofs that end with goals still open\n- `remove_extraneous_tactics` — truncate trailing tactics after the proof closes\n- `apply_terminal_tactics` — try terminal tactics at each `sorry` and at each block left with goals open, including `case`, `next`, `cases`, `induction`, and tactic `match` branches\n- `replace_unsafe_tactics` — replace `native_decide` with `decide +kernel`\n- `remove_unknown_options` — strip `set_option` commands referencing an unknown option\n- `enable_autoImplicit` — set `autoImplicit true` when a command needs auto-implicit binders\n- `relax_defeq_transparency` — set `backward.isDefEq.respectTransparency false` when a command fails due to improper reducibility/transparency settings for implicit arguments (Lean ≥ 4.29 only)\n\nIf `repairs` is omitted, all of the above run. Pass an explicit list to limit which apply. See \"Available Repairs\" below for details on each pass.\n\nTerminal tactics can repair proof sites written in a command macro invocation. When the site also supplies an unselected declaration or changing it changes a generated statement, the site stays in place.\n\nWhen `names` or `indices` select declarations, an unknown option inside an unselected declaration stays in place. The worker can still remove file-level options and wrappers that cover a selected declaration. Errors in unselected code can keep `okay` false.\n\n**Note on malformed commands:** Lean's parser silently discards source it cannot parse as a command (e.g., a stray `#fake_command`). Such text is dropped during the initial parse and never reaches `repair_proofs`. The reprinted output will not contain it. This is a property of Lean's parser, not `repair_proofs`.",
+  "details": "Attempt to repair broken theorem proofs. Available repairs:\n\n- `insert_sorries` — append `sorry` to proofs that end with goals still open\n- `remove_extraneous_tactics` — truncate trailing tactics after the proof closes\n- `apply_terminal_tactics` — try terminal tactics at each `sorry` and at each block left with goals open, including `case`, `next`, `cases`, `induction`, and tactic `match` branches\n- `replace_unsafe_tactics` — replace `native_decide` with `decide +kernel`\n- `remove_unknown_options` — strip `set_option` commands referencing an unknown option\n- `enable_autoImplicit` — set `autoImplicit true` when a command needs auto-implicit binders\n- `relax_defeq_transparency` — set `backward.isDefEq.respectTransparency false` when a command fails due to improper reducibility/transparency settings for implicit arguments (Lean ≥ 4.29 only)\n\nIf `repairs` is omitted, all of the above run. Pass an explicit list to limit which apply. See \"Available Repairs\" below for details on each pass.\n\nTerminal tactics can repair proof sites written in a command macro invocation. When the site also supplies an unselected declaration or changing it changes a generated statement, the site stays in place. Generated declarations with separate proof arguments can be repaired independently, even when one name is a prefix of another.\n\nWhen `names` or `indices` select declarations, an unknown option inside an unselected declaration stays in place. The worker can still remove file-level options and wrappers that cover a selected declaration. Errors in unselected code can keep `okay` false.\n\n**Note on malformed commands:** Lean's parser silently discards source it cannot parse as a command (e.g., a stray `#fake_command`). Such text is dropped during the initial parse and never reaches `repair_proofs`. The reprinted output will not contain it. This is a property of Lean's parser, not `repair_proofs`.",
   "description": "repair broken theorem proofs",
   "cli_output": {
    "mode": "lean_stdout",
@@ -1588,7 +1623,7 @@
     "name": "terminal_tactics",
     "type": "list",
     "description": "Tactics to try for closing goals",
-    "details": "Used when `apply_terminal_tactics` repair is applied. Tactics tried in order; stops on first success. Defaults to `grind`.",
+    "details": "The `apply_terminal_tactics` repair tries these tactics in order and stops at the first success. Multiline tactics accept LF and CRLF. The edited source keeps the input file’s line endings. Defaults to `grind`.",
     "required": false,
     "default": [
      "grind"
@@ -1673,7 +1708,7 @@
     "name": "repair_stats",
     "type": "dict",
     "description": "Count of each repair type applied",
-    "details": "Maps repair names to counts (e.g., `{\"apply_terminal_tactics\": 2}`)."
+    "details": "Maps repair names to counts (e.g., `{\"apply_terminal_tactics\": 2}`).\n\nFor `remove_extraneous_tactics`, each applied source edit counts once, even if several goals report the same redundant tactic. The repair keeps tactics that another goal uses."
    },
    {
     "name": "okay",
@@ -2277,7 +2312,7 @@
     "name": "terminal_tactics",
     "type": "list",
     "description": "Tactics to try when attempting to disprove",
-    "details": "Tactics tried in order to prove the negation. Each candidate can be a single tactic or a sequence separated by newlines or semicolons. `grind` often works for false statements. Defaults to 'grind'. A tactic can refer to the selected theorem's universe parameters and enclosing universe declarations, even when those names do not appear in the goal type.\nIf an attempt in the final environment is unsuccessful, the tool also tries the theorem's declaration scope. This makes local notation, open namespaces and local instances available.\nA terminal tactic must produce a complete proof that Lean's kernel accepts and that uses only Lean's standard axioms. The tool continues to the next tactic if this check fails.\n",
+    "details": "Tactics tried in order to prove the negation. Each candidate can be a single tactic or a sequence separated by newlines or semicolons. `grind` often works for false statements. Defaults to 'grind'. A tactic can refer to the selected theorem's universe parameters and enclosing universe declarations, even when those names do not appear in the goal type.\nIf an attempt in the final environment is unsuccessful, the tool also tries the theorem's declaration scope. This makes local notation, open namespaces and local instances available.\nA terminal tactic must produce a complete proof that Lean's kernel accepts. The proof and its negated statement may use only Lean's standard axioms. The tool continues to the next tactic if this check fails.\n",
     "required": false,
     "default": [
      "grind"
@@ -2367,6 +2402,13 @@
     "details": "The Lean code that was actually processed. May differ from input if `ignore_imports=true` caused header injection."
    },
    {
+    "name": "source_map",
+    "type": "dict",
+    "optional": true,
+    "description": "Body coordinates after import substitution",
+    "details": "Present when the default header replaced the input header. The same Lean body starts at `input` in the request and at `content` in the processed result. Each position has a 1-based `line` and a 0-based `column` counted in Unicode characters. Positions before the body in the processed header cannot be mapped to the input."
+   },
+   {
     "name": "lean_messages",
     "type": "dict",
     "description": "Messages from Lean compiler",
@@ -2412,7 +2454,7 @@
  },
  "normalize": {
   "title": "Normalize",
-  "details": "Standardize Lean file formatting to prepare for other operations, especially `merge` operations. When section removal flattens a noncomputable section, Engine preserves noncomputability in the returned source. Use this tool to detect when a file is unusually structured, in which case other Axle operations may behave unexpectedly.",
+  "details": "Standardize Lean file formatting to prepare for other operations, especially `merge` operations. When section removal flattens a noncomputable section, Engine preserves noncomputability in the returned source. Use this tool to detect when a file is unusually structured, in which case other Axle operations may behave unexpectedly. When the execution budget expires during scoped notation expansion, Engine returns `LeanTimeout` and skips the remaining notations.",
   "description": "standardize Lean file formatting",
   "cli_output": {
    "mode": "lean_stdout",

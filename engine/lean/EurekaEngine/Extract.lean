@@ -1,12 +1,14 @@
 /-
-Eureka Engine: `extract_decls`, `extract_theorems` and `extract_proof_states`.
+Eureka Engine: `extract_decls` and `extract_theorems`.
 -/
 import Lean
 import EurekaEngine.Compat
 import EurekaEngine.Util
 import EurekaEngine.Frontend
 import EurekaEngine.Decls
+import EurekaEngine.OpenScopes
 import EurekaEngine.Check
+import EurekaEngine.ProofStates
 
 open Lean Elab Meta
 
@@ -153,16 +155,6 @@ structure ExtractionIndex where
   commandDeps : Array (Array Nat)
   scopeCommands : Array Bool
 
-private def resolveSourceNamespace (env : Environment) (currNamespace : Name)
-    (openDecls : List OpenDecl) (id : Ident) : List Name :=
-  match id.raw with
-  | .ident _ _ name pre =>
-    let resolved := pre.filterMap fun
-      | .namespace ns => some ns
-      | _ => none
-    if resolved.isEmpty then ResolveName.resolveNamespace env currNamespace openDecls name else resolved
-  | _ => []
-
 /-- Namespace references in the elaborated command's scope, including `open … in` commands. -/
 private def usedNamespaces (ctx : ContextInfo) (stx : Syntax) : List Name :=
   let resolve := resolveSourceNamespace ctx.env ctx.currNamespace ctx.openDecls
@@ -181,57 +173,146 @@ private def usedNamespaces (ctx : ContextInfo) (stx : Syntax) : List Name :=
         | .explicit .. => none
   | _ => []
 
-/-- Resolve an opening and update the namespace lookup for its body. Lean resolves a list
-of simple openings left to right. Scoped and explicit opens do not change namespace lookup. -/
-private def enterOpen (env : Environment) (currNamespace : Name) (opens : List OpenDecl)
-    (decl : TSyntax ``Parser.Command.openDecl) : List Name × List OpenDecl :=
-  let resolve := resolveSourceNamespace env currNamespace
-  match decl with
-  | `(Parser.Command.openDecl| $nss*) =>
-    nss.foldl (init := ([], opens)) fun (used, current) id =>
-      let found := resolve current id
-      (used ++ found, found.foldl (fun scope ns => .simple ns [] :: scope) current)
-  | `(Parser.Command.openDecl| scoped $nss*) => (nss.toList.flatMap (resolve opens), opens)
-  | `(Parser.Command.openDecl| $ns hiding $ids*) =>
-    let found := resolve opens ns
-    let hidden := (ids.map (·.getId)).toList
-    (found, found.foldl (fun scope ns => .simple ns hidden :: scope) opens)
-  | `(Parser.Command.openDecl| $ns ($_ids*)) => (resolve opens ns, opens)
-  | `(Parser.Command.openDecl| $ns renaming $[$_froms -> $_tos],*) => (resolve opens ns, opens)
-  | _ => ([], opens)
-
-/-- Term-local opens may be absent from the info tree. Walk the source syntax with its
-lexical opens, entering a qualified declaration's namespace before resolving its proof. -/
-private partial def proofNamespaces (cmd : CmdInfo) : List Name :=
-  let namespaces : Std.HashMap Nat Name :=
-    (declsInCommand cmd.index cmd.stx).foldl (init := {}) fun known decl =>
-      match decl.shortName? with
-      | some name =>
-        let ns := (qualifyDeclName cmd.currNamespace name).getPrefix
-        if ns == cmd.currNamespace then known else known.insert decl.startPos.idx ns
-      | none => known
-  visit cmd.envBefore namespaces cmd.currNamespace cmd.openDecls cmd.stx []
-where
-  visit (env : Environment) (namespaces : Std.HashMap Nat Name) (currNamespace : Name)
-      (opens : List OpenDecl) (stx : Syntax) (used : List Name) : List Name :=
-    let currNamespace := (stx.getPos?.bind fun pos => namespaces[pos.idx]?).getD currNamespace
-    if stx.isOfKind ``Parser.Command.in && stx[0].isOfKind ``Parser.Command.open then
-      let (_, scope) := enterOpen env currNamespace opens ⟨stx[0][1]⟩
-      visit env namespaces currNamespace scope stx[2] used
-    else if stx.isOfKind ``Parser.Term.open || stx.isOfKind ``Parser.Tactic.open then
-      let (found, scope) := enterOpen env currNamespace opens ⟨stx[1]⟩
-      visit env namespaces currNamespace scope stx[3] (found ++ used)
-    else
-      stx.getArgs.foldl (fun found child => visit env namespaces currNamespace opens child found) used
-
 /-- Lean elaborates each child of a null node returned by a command macro. -/
 private partial def unpackCommands (stx : Syntax) : Array Syntax :=
   if stx.isOfKind nullKind then stx.getArgs.flatMap unpackCommands else #[stx]
+
+private def activeParserScopes (env : Environment) : NameSet :=
+  let state := Parser.parserExtension.ext.getState (asyncMode := .local) env
+  (state.stateStack.head?.map (·.activeScopes)).getD {}
+
+private def parserScopeNames (scopes : NameSet) : Array Name := Id.run do
+  let mut result := #[]
+  for name in scopes do result := result.push name
+  return result
+
+private unsafe def sameActiveParserScopesFast (before after : NameSet) : Bool :=
+  ptrEq before after || parserScopeNames before == parserScopeNames after
+
+@[implemented_by sameActiveParserScopesFast]
+private def sameActiveParserScopes (before after : NameSet) : Bool :=
+  parserScopeNames before == parserScopeNames after
+
+private unsafe def prependedEntriesFast {α : Type} (before after : List α) : List α :=
+  go after []
+where
+  -- Adding an entry prepends it to the persistent list of entries in this file.
+  go (remaining reversed : List α) : List α :=
+    if ptrEq remaining before then reversed.reverse
+    else match remaining with
+      | entry :: tail => go tail (entry :: reversed)
+      | [] => after.take (after.length - before.length)
+
+@[implemented_by prependedEntriesFast]
+private def prependedEntries {α : Type} (before after : List α) : List α :=
+  after.take (after.length - before.length)
+
+private def addedAliasTargets (before after : Environment) : List Name :=
+  let entriesBefore := Lean.aliasExtension.getEntries before
+  let entriesAfter := Lean.aliasExtension.getEntries after
+  (prependedEntries entriesBefore entriesAfter).filterMap fun (aliasName, target) =>
+    if (getAliases before aliasName false).contains target then none else some target
+
+private def pushSimpRuleTargets (targets : Array Name) (rule : SimpTheorem) : Array Name :=
+  targets.push rule.origin.key ++ rule.proof.getUsedConstants
+
+private def sameSimpRule (old new : SimpTheorem) : Bool :=
+  old.proof == new.proof && old.origin == new.origin && old.priority == new.priority &&
+    old.levelParams == new.levelParams && old.post == new.post && old.perm == new.perm &&
+    old.rfl == new.rfl
+
+private def simpTrieContents : DiscrTree.Trie SimpTheorem →
+    Array SimpTheorem × Array (DiscrTree.Key × DiscrTree.Trie SimpTheorem) := by
+  run_tac
+    if (← getEnv).contains `Lean.Meta.DiscrTree.Trie.chain then
+      Lean.Elab.Tactic.evalTactic (← `(tactic| exact fun
+        | .node values children => (values, children)
+        | .chain key child => (#[], #[(key, child)])))
+    else
+      Lean.Elab.Tactic.evalTactic (← `(tactic| exact fun
+        | .node values children => (values, children)))
+
+private partial def simpTrieTargetsCore
+    (shared : DiscrTree.Trie SimpTheorem → DiscrTree.Trie SimpTheorem → Bool)
+    (old new : DiscrTree.Trie SimpTheorem) (targets : Array Name) : Array Name := Id.run do
+  if shared old new then return targets
+  let (oldRules, oldChildren) := simpTrieContents old
+  let (newRules, newChildren) := simpTrieContents new
+  let mut targets := targets
+  for rule in newRules do
+    unless oldRules.any (sameSimpRule rule) do
+      targets := pushSimpRuleTargets targets rule
+  for (key, child) in newChildren do
+    let empty := DiscrTree.Trie.node #[] #[]
+    let oldChild := oldChildren.binSearch (key, empty) (fun a b => a.1 < b.1)
+    targets := simpTrieTargetsCore shared ((oldChild.map (·.2)).getD empty) child targets
+  return targets
+
+private unsafe def simpTrieTargetsFast := simpTrieTargetsCore ptrEq
+
+@[implemented_by simpTrieTargetsFast]
+private def simpTrieTargets := simpTrieTargetsCore (fun _ _ => false)
+
+private def activeSimpRuleTargets (old new : SimpTheoremTree) (targets : Array Name) : Array Name :=
+  foldMapEntryChanges old.root new.root targets fun targets _ oldTrie newTrie =>
+    simpTrieTargets (oldTrie.getD (.node #[] #[])) newTrie targets
+
+private abbrev SimpExtensionState := ScopedEnvExtension.StateStack SimpEntry SimpEntry SimpTheorems
+
+private def simpStateTargets (old new : SimpExtensionState) (targets : Array Name) : Array Name := Id.run do
+  let mut targets := targets
+  -- Scoped registrations can be inactive until a later `open scoped`.
+  for entry in prependedEntries old.newEntries new.newEntries do
+    let rule := match entry with
+      | .global rule | .scoped _ rule => rule
+    match rule with
+    | .thm thm => targets := pushSimpRuleTargets targets thm
+    | .toUnfold name => targets := targets.push name
+    | .toUnfoldThms name thms => targets := targets.push name ++ thms
+  -- Local registrations can replace a rule's priority or phase without changing its origin.
+  let oldActive := (old.stateStack.head?.map (·.state)).getD {}
+  let newActive := (new.stateStack.head?.map (·.state)).getD {}
+  targets := activeSimpRuleTargets oldActive.pre newActive.pre targets
+  targets := activeSimpRuleTargets oldActive.post newActive.post targets
+  targets := foldMapEntryChanges oldActive.toUnfoldThms newActive.toUnfoldThms targets
+    fun targets name previous thms => if previous == some thms then targets else targets.push name ++ thms
+  targets := targets ++ addedMapKeys oldActive.toUnfold.set newActive.toUnfold.set
+  targets := targets ++ (addedMapKeys oldActive.erased.set newActive.erased.set).map Origin.key
+  return targets ++ (addedMapKeys newActive.erased.set oldActive.erased.set).map Origin.key
+
+private unsafe def simpRegistrationTargetsFast (ext : SimpExtension) (before after : Environment)
+    (targets : Array Name) : Array Name :=
+  let old := ext.ext.getState (asyncMode := .local) before
+  let new := ext.ext.getState (asyncMode := .local) after
+  if ptrEq old new then targets else simpStateTargets old new targets
+
+@[implemented_by simpRegistrationTargetsFast]
+private def simpRegistrationTargets (ext : SimpExtension) (before after : Environment)
+    (targets : Array Name) : Array Name :=
+  simpStateTargets (ext.ext.getState (asyncMode := .local) before)
+    (ext.ext.getState (asyncMode := .local) after) targets
+
+-- Walk command elaboration only. A tactic or term's info does not establish a source command.
+private partial def elaboratedReplayCommand : InfoTree → Bool
+  | .context _ tree => elaboratedReplayCommand tree
+  | .node (.ofCommandInfo command) children =>
+    let stx := command.stx
+    if stx.isOfKind ``Parser.Command.attribute || stx.isOfKind ``Parser.Command.«export» then true
+    else if stx.isOfKind ``Parser.Command.declaration then false
+    -- An explicit attribute prefix of a declaration has only command-local scope.
+    else if stx.isOfKind ``Parser.Command.in && stx[0].isOfKind ``Parser.Command.attribute &&
+        (innerCommand stx).isOfKind ``Parser.Command.declaration then false
+    else children.any elaboratedReplayCommand
+  | .node (.ofMacroExpansionInfo _) children => children.any elaboratedReplayCommand
+  | _ => false
 
 private def preservesSourceScope (cmd : CmdInfo) (infos : Array (ContextInfo × Info)) : Bool := Id.run do
   let changesContext (stx : Syntax) :=
     isScopingCommand stx || (innerCommand stx).isOfKind ``Parser.Command.«export»
   if cmd.scopeChanged || changesContext cmd.stx then return true
+  -- Command elaborators can leave scoped notation active without changing the command scope stack.
+  if !sameActiveParserScopes (activeParserScopes cmd.envBefore) (activeParserScopes cmd.envAfter) then
+    return true
   let mut expanded := #[cmd.stx]
   for (_, info) in infos do
     -- Track only expansions of commands emitted by the outer macro.
@@ -242,7 +323,8 @@ private def preservesSourceScope (cmd : CmdInfo) (infos : Array (ContextInfo × 
         let commands := unpackCommands expansion.output
         if commands.any changesContext then return true
         expanded := expanded.eraseIdxIfInBounds i ++ commands
-  return false
+  -- A custom command can call `elabCommand` directly, without emitting a macro expansion.
+  return cmd.trees.any elaboratedReplayCommand
 
 /-- Earlier commands needed to replay each source command. Compute this once
 per full extraction, including references erased from the kernel expression. -/
@@ -254,8 +336,10 @@ def sourceDependencies (p : Processed) (cancelTk? : Option IO.CancelToken := non
   for cmd in p.cmds do
     checkCancellation cancelTk?
     let infos := allInfos cmd
-    scopeCommands := scopeCommands.push (preservesSourceScope cmd infos)
-    let mut refs : Array Name := #[]
+    let mut refs := (addedAliasTargets cmd.envBefore cmd.envAfter).toArray
+    for ext in p.simpExtensions do
+      refs := simpRegistrationTargets ext cmd.envBefore cmd.envAfter refs
+    scopeCommands := scopeCommands.push (!refs.isEmpty || preservesSourceScope cmd infos)
     let constants := cmd.newConsts.map (fun n => (n, cmd.envAfter)) ++ cmd.exampleEnv?.toList.toArray
     for (n, env) in constants do
       if let some ci := env.find? n then
@@ -264,9 +348,13 @@ def sourceDependencies (p : Processed) (cancelTk? : Option IO.CancelToken := non
     let mut required : Std.HashSet Nat := {}
     for n in refs do
       if let some i := producer[n]? then required := required.insert i
-    if !namespaceProducer.isEmpty then
-      for ns in proofNamespaces cmd do
-        if let some i := namespaceProducer[ns]? then required := required.insert i
+    unless producer.isEmpty && namespaceProducer.isEmpty do
+      for opened in sourceOpens cmd do
+        for ns in opened.namespaces do
+          if let some i := namespaceProducer[ns]? then required := required.insert i
+        for selector in opened.selectors do
+          for (_, name) in selector.targets do
+            if let some i := producer[name]? then required := required.insert i
     for (ctx, info) in infos do
       match info with
       | .ofTermInfo ti =>
@@ -468,63 +556,5 @@ def extractImpl (base : BaseEnv) (args : Json) (cancelTk? : Option IO.CancelToke
 
 def extractDecls : Tool := fun base args tk => extractImpl base args tk false
 def extractTheorems : Tool := fun base args tk => extractImpl base args tk true
-
-/-! ## extract_proof_states -/
-
-/-- Byte offsets of the end of each line (1-based line index in the result's position). -/
-def lineEnds (src : String) : Array Nat := Id.run do
-  let bytes := src.toUTF8
-  let mut out := #[]
-  for i in [:bytes.size] do
-    if bytes[i]! == 10 then
-      let endPos := if i > 0 && bytes[i - 1]! == 13 then i - 1 else i
-      out := out.push endPos
-  if bytes.size == 0 || bytes[bytes.size - 1]! != 10 then out := out.push bytes.size
-  return out
-
-def extractProofStates : Tool := fun base args cancelTk? => do
-  let t0 ← tryIO nowMs
-  let content ← Args.str args "content"
-  let common ← CommonArgs.parse args
-  let p ← runProcess base (common.toConfig cancelTk?) content common.timeoutSeconds
-  tryLeanIO common.timeoutSeconds do
-    let fm := p.inputCtx.fileMap
-    let ends := lineEnds p.content
-    let cap := 10000000
-    let mut states : Array Json := #[]
-    let mut total := 0
-    let mut truncated := false
-    let mut tool : Msgs := {}
-    let mut cmdIndex := 0
-    for i in [:ends.size] do
-      checkCancellation cancelTk?
-      let line := i + 1
-      let hover : RawPos := RawPos.ofIdx ends[i]!
-      while true do
-        let some next := p.cmds[cmdIndex + 1]? | break
-        if hover.idx < next.startPos.idx then break
-        cmdIndex := cmdIndex + 1
-      let some cmd := p.cmds[cmdIndex]? | break
-      -- The editor can show goals throughout whitespace and comments after the last tactic.
-      let stop := (cmd.stx.getTrailingTailPos?.getD cmd.endPos).idx
-      if hover.idx < cmd.startPos.idx || hover.idx > stop then continue
-      let results := cmd.trees.toList.flatMap (·.goalsAt? fm hover)
-      if results.isEmpty then continue
-      let blocks ← results.filterMapM fun r => do
-        checkCancellation cancelTk?
-        let goals := if r.useAfter then r.tacticInfo.goalsAfter else r.tacticInfo.goalsBefore
-        if goals.isEmpty then return none
-        let ctx := { r.ctxInfo with mctx := if r.useAfter then r.tacticInfo.mctxAfter else r.tacticInfo.mctxBefore }
-        return some (← ppGoals ctx goals common.ppOptions)
-      let text := if blocks.isEmpty then "no goals" else "\n".intercalate blocks
-      if total + text.length > cap then
-        truncated := true
-        tool := tool.warning s!"proof_states truncated at line {line}: the 10,000,000-character cap was reached"
-        break
-      total := total + text.length
-      states := states.push (Json.mkObj [("line", line), ("proof_state", text)])
-    checkCancellation cancelTk?
-    let fields ← baseResponse p tool t0 #[("parse_ms", p.elabMs)] cancelTk?
-    return Json.mkObj <| fields.toList ++ [("proof_states", Json.arr states), ("truncated", truncated)]
 
 end EurekaEngine

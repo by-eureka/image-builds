@@ -236,12 +236,15 @@ def mergeGeneratedProofs (env : Environment) : IO Unit := do
       (rendered.splitOn "pair_for left right").length != 2 then
       throw <| IO.userError s!"a shared invocation was split or lost its proof: {rendered}"
 
-  let mixed := pair ++ "pair_for left right from True.intro and sorry\n"
-  let arguments := Json.mkObj [("documents", toJson #[first, mixed])]
-  let .error (.user reason) ← (merge base arguments none).run
-    | throw <| IO.userError "a generated invocation was partially merged"
-  unless (reason.splitOn "Cannot merge part of the command macro invocation").length > 1 do
-    throw <| IO.userError reason
+  for sibling in ["right", "left.pending"] do
+    let first := pair ++ s!"pair_for left {sibling} from sorry and rfl\n"
+    let mixed := pair ++ s!"pair_for left {sibling} from True.intro and sorry\n"
+    for documents in [#[first, mixed], #[mixed, first]] do
+      let arguments := Json.mkObj [("documents", toJson documents)]
+      let .error (.user reason) ← (merge base arguments none).run
+        | throw <| IO.userError s!"merge lost a completed proof from the invocation for {sibling}"
+      unless (reason.splitOn "Cannot merge part of the command macro invocation").length > 1 do
+        throw <| IO.userError reason
 
   let definition := "import Init\nmacro \"value_for \" n:ident \" is \" v:term : command =>\n" ++
     "  `(def $n : Nat := $v)\n"
@@ -250,6 +253,27 @@ def mergeGeneratedProofs (env : Environment) : IO Unit := do
   let checked ← process base {} (both ++ "example : val = 1 ∧ reader = 2 := ⟨rfl, rfl⟩\n")
   unless !checked.hasErrors && (both.splitOn "value_for val_1 is 2").length == 2 do
     throw <| IO.userError s!"a conflicting generated name did not survive renaming: {both}"
+
+  let auxiliary := r#"import Init
+open Lean
+macro "emitOwned" : command => do
+  let complete := mkIdent `root
+  let pending := mkIdent `root.pending
+  let a ← `(command| theorem $complete : True := trivial)
+  let b ← `(command| theorem $pending : True := witness where witness : True := sorry)
+  return ⟨mkNullNode #[a, b]⟩
+emitOwned
+"#
+  let p ← process base {} auxiliary
+  if p.hasErrors then throw <| IO.userError s!"could not elaborate auxiliary fixture: {(← p.leanMessages).errors}"
+  let rows ← mergeDecls 0 p
+  unless rows.map (fun d => (d.name, d.clean)) == #[(`root, true), (`root.pending, false)] do
+    throw <| IO.userError "merge attributed the pending theorem's helper to its completed sibling"
+  let unindexed ← collectElaboratedDecls p
+  let flags := unindexed.map fun d =>
+    ({ d with commandAuxiliaries? := none } : Decl).directlyUsesSorry
+  unless flags == #[false, true] do
+    throw <| IO.userError "declarations without the index lost their auxiliary ownership"
 
 /-- The selected proof can move between source frames, while its local names,
 the order of compile-time checks, and the exported declarations remain observable. -/

@@ -11,6 +11,7 @@ import EurekaEngine.Util
 import EurekaEngine.Frontend
 import EurekaEngine.Decls
 import EurekaEngine.ElaboratedDecls
+import EurekaEngine.OpenScopes
 import EurekaEngine.Verify
 
 open Lean Elab Meta
@@ -390,11 +391,8 @@ def have2sorry : Tool := fun base args cancelTk? => do
 
 /-! ## theorem2sorry -/
 
-private def attachedWhere? (body : Syntax) : Option (Syntax × RawPos) := do
-  let parts := (if body.isOfKind ``Parser.Command.declValEqns then body[0] else body).getArgs
-  let i ← parts.findIdx? (fun part => part[0].isOfKind ``Parser.Term.whereDecls)
-  let prior ← (parts.extract 0 i).reverse.findSome? (·.getTailPos?)
-  return (parts[i]![0], prior)
+private def attachedWhere? (body : Syntax) : Option (Syntax × RawPos) :=
+  (attachedWherePart? body).map fun (part, prior) => (part[0], prior)
 
 /-- Edit replacing the body of a declaration by `:= sorry`. -/
 def sorryBodyEdit (src : String) (d : Decl) : Option Edit := do
@@ -795,21 +793,35 @@ def rewrittenIdent (written c c' : Name) (fullName := false) : String :=
 def expandedIdent (written c : Name) : String :=
   if constantStem written c == 0 then written.toString else rewrittenIdent written c c true
 
+private def copiedReferenceEdit? (destination : Name) (ref : ConstantRef) : Option Edit := do
+  guard (ref.currNamespace != destination && ref.recursive?.isNone &&
+    !(`_root_).isPrefixOf ref.written)
+  let resolve ns := resolveGlobalNameCompat ref.env ns ref.openDecls ref.written
+  guard (resolve ref.currNamespace != resolve destination)
+  let full := userFacingName ref.target
+  let spelling := match ref.aliasFields? with
+    | some fields => fields.foldl Name.str full
+    | none => rewrittenName ref.written full full true
+  let text := nameInSource (`_root_ ++ spelling) (Parser.getTokenTable ref.env)
+  return { start := ref.start.idx, stop := ref.stop.idx, text }
+
 /-- Protect written global references when a term is copied into another namespace. -/
-def copiedReferenceEdits (p : Processed) (cmd : CmdInfo) (destination : Name) : Array Edit := Id.run do
-  let mut edits := #[]
-  for ref in collectConstantRefs { p with cmds := #[cmd] } #[] (forExpansion := true) do
-    if ref.currNamespace == destination || ref.recursive?.isSome ||
-        (`_root_).isPrefixOf ref.written then continue
-    let resolve ns := resolveGlobalNameCompat ref.env ns ref.openDecls ref.written
-    if resolve ref.currNamespace == resolve destination then continue
-    let full := userFacingName ref.target
-    let spelling := match ref.aliasFields? with
-      | some fields => fields.foldl Name.str full
-      | none => rewrittenName ref.written full full true
-    let text := nameInSource (`_root_ ++ spelling) (Parser.getTokenTable ref.env)
-    edits := edits.push { start := ref.start.idx, stop := ref.stop.idx, text }
-  return edits
+def copiedReferenceEdits (p : Processed) (cmd : CmdInfo) (destination : Name) : Array Edit :=
+  (collectConstantRefs { p with cmds := #[cmd] } #[] (forExpansion := true)).filterMap
+    (copiedReferenceEdit? destination)
+
+/-- The written global references in a command, indexed by source range. -/
+structure CopiedReferences where private mk ::
+  private index : Array (LocatedInfo ConstantRef)
+
+def CopiedReferences.collect (p : Processed) (cmd : CmdInfo) : CopiedReferences :=
+  let refs := collectConstantRefs { p with cmds := #[cmd] } #[] (forExpansion := true)
+  ⟨LocatedInfo.index refs fun ref => some (ref.start, ref.stop)⟩
+
+def CopiedReferences.edits (refs : CopiedReferences) (start stop : Nat) (destination : Name) :
+    Array Edit :=
+  (LocatedInfo.within refs.index start stop).filterMap fun ref =>
+    copiedReferenceEdit? destination ref.info
 
 /-- The new name of a constant under a renaming map (prefix-aware: renaming `enum` also renames
 `enum.caseA`). -/
@@ -979,6 +991,70 @@ private partial def eraseCommandTokens (stx : Syntax) (edits : Array Edit := #[]
     return edits.push ⟨b.idx, e.idx, ""⟩
   | _ => return stx.getArgs.foldl (fun acc child => eraseCommandTokens child acc) edits
 
+private structure RenamedOpenMember where
+  selector : OpenSelector
+  target : Name
+  relative? : Option Name
+
+private def renamedOpenMember (mapping : Array (Name × Name)) (selector : OpenSelector) :
+    Option RenamedOpenMember := do
+  let [(namespaceName, target)] := selector.targets | none
+  let old := userFacingName target
+  let dest := (renamedConst mapping old).getD old
+  let relative? :=
+    if old == dest then some selector.ident.getId
+    else if namespaceName.isPrefixOf dest && namespaceName != dest then
+      some (dest.replacePrefix namespaceName .anonymous)
+    else if old.getPrefix == dest.getPrefix then
+      some (rewrittenName selector.ident.getId old dest false)
+    else none
+  return ⟨selector, dest, relative?⟩
+
+/-- Keep selector edits relative to their opening. An explicit open with members
+in different namespaces can spell them all from the root, using the original aliases.
+Hiding a name that moved elsewhere no longer requires mentioning it. -/
+private def renamedOpenEdits (p : Processed) (mapping : Array (Name × Name)) :
+    Array Edit × Std.HashSet Nat := Id.run do
+  if mapping.isEmpty then return (#[], {})
+  let mut edits := #[]
+  let mut handled : Std.HashSet Nat := {}
+  let tokenEdit (stx : Syntax) (text : String) : Option Edit := do
+    return ⟨(← stx.getPos?).idx, (← stx.getTailPos?).idx, text⟩
+  for cmd in p.cmds do
+    for opened in sourceOpens cmd (commandOpens := true) do
+      if opened.selectors.isEmpty then continue
+      let some members := opened.selectors.mapM (renamedOpenMember mapping) | continue
+      let tokens := Parser.getTokenTable cmd.envBefore
+      let text := (nameInSource · tokens)
+      let stx := opened.stx.raw
+      let isHiding := stx.isOfKind ``Parser.Command.openHiding
+      let isOnly := stx.isOfKind ``Parser.Command.openOnly
+      let useRoot := !isHiding && members.any (·.relative?.isNone)
+      if useRoot then
+        if let some edit := tokenEdit stx[0] "_root_" then edits := edits.push edit
+        if isOnly then
+          if let some edit := tokenEdit stx[1] " renaming " then edits := edits.push edit
+          if let some edit := tokenEdit stx[3] " " then edits := edits.push edit
+      else if isHiding && members.all (·.relative?.isNone) then
+        if let some edit := tokenEdit stx[1] "" then edits := edits.push edit
+      for (member, i) in members.zipIdx do
+        let id := member.selector.ident
+        let alias? := member.selector.alias?
+        for written in id :: alias?.toList do
+          if let some pos := written.raw.getPos? then handled := handled.insert pos.idx
+        let replacement :=
+          if useRoot then
+            let target := text (`_root_ ++ member.target)
+            if isOnly then
+              let comma := if i + 1 < members.size then "," else ""
+              some s!"{target} -> {text id.getId}{comma}"
+            else some target
+          else match member.relative? with
+            | none => some ""
+            | some name => if name != id.getId then some (text name) else none
+        if let some edit := replacement.bind (tokenEdit id.raw) then edits := edits.push edit
+  return (edits, handled)
+
 /-- Separate moved members from selectors relative to the original export namespace. -/
 private def movedExportEdits (p : Processed) (refs : Array ConstantRef) (mapping : Array (Name × Name)) :
     Array Edit × Std.HashSet Nat := Id.run do
@@ -1047,9 +1123,10 @@ def constantRenameEdits (p : Processed) (decls : Array Decl) (mapping : Array (N
   if mapping.isEmpty && added.isEmpty then return #[]
   let refs := collectConstantRefs p decls (sourceOnly := true)
   let (exports, moved) := movedExportEdits p refs mapping
-  let mut edits := exports ++ quotationRenameEdits p mapping added
+  let (opens, selectors) := renamedOpenEdits p mapping
+  let mut edits := exports ++ opens.filter (!moved.contains ·.start) ++ quotationRenameEdits p mapping added
   for r in refs do
-    if moved.contains r.start.idx then continue
+    if moved.contains r.start.idx || selectors.contains r.start.idx then continue
     let c := userFacingName r.target
     let w := r.written.replacePrefix `_root_ .anonymous
     let dest := (renamedConst mapping c).getD c
@@ -1363,8 +1440,9 @@ private def normalizationScopes (p : Processed) : Std.HashSet Nat := Id.run do
   return keep
 
 /-- One normalization pass over a processed file. Returns the edits and how many changes were made. -/
-def normalizePass (p : Processed) (decls : Array Decl) (pass : String) (ppOpts : Options) :
-    IO (Array Edit × Nat × Array String) := do
+def normalizePass (p : Processed) (decls : Array Decl) (pass : String) (ppOpts : Options)
+    (cancelTk? : Option IO.CancelToken := none) : IO (Array Edit × Nat × Array String) := do
+  checkCancellation cancelTk?
   let src := p.content
   let mut edits : Array Edit := #[]
   let mut warnings : Array String := #[]
@@ -1444,14 +1522,17 @@ def normalizePass (p : Processed) (decls : Array Decl) (pass : String) (ppOpts :
   | "expand_scoped_notations" =>
     let kinds := scopedSyntaxKinds p.state.env
     for cmd in p.cmds do
+      checkCancellation cancelTk?
       let infos := termInfos cmd
       for node in scopedNotationNodes kinds cmd.stx do
+        checkCancellation cancelTk?
         let (some b, some e) := (node.getPos?, node.getTailPos?) | continue
         let some (ctx, ti) := infos.find? (fun (_, ti) => ti.stx.getPos? == some b && ti.stx.getTailPos? == some e) | continue
         let text ← ctx.runMetaM ti.lctx do
           let expr ← instantiateMVars ti.expr
           let opts := (mergeOptions ctx.options ppOpts).setBool `pp.notation false |>.setBool `pp.fullNames true
           return (← withOptions (fun _ => opts) (ppExpr (annotateNumeralTypes expr))).pretty
+        checkCancellation cancelTk?
         -- Already parenthesized in the source? Then no extra parentheses.
         let mut i := b.idx
         while i > 0 && byteAt? src (i - 1) == some 32 do i := i - 1
@@ -1569,7 +1650,8 @@ def normalize : Tool := fun base args cancelTk? => do
   for pass in normalizations do
     if !passes.contains pass then continue
     let decls ← tryIO (collectDecls current)
-    let (edits, count, warnings) ← tryIO (normalizePass current decls pass common.ppOptions)
+    let (edits, count, warnings) ← tryLeanIO common.timeoutSeconds
+      (normalizePass current decls pass common.ppOptions cancelTk?)
     for w in warnings do tool := tool.warning w
     if edits.isEmpty then continue
     stats := stats.bump pass count

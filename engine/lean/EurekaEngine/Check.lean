@@ -163,19 +163,33 @@ private def prepareScannedSelection (cfg : ProcessConfig) (sel : Selection)
 
 /-- The common response fields, with elapsed time measured after formatting diagnostics. -/
 def baseResponse (p : Processed) (toolMsgs : Msgs) (started : Nat) (timings : Array (String × Json))
-    (cancelTk? : Option IO.CancelToken) : IO (Array (String × Json)) := do
+    (cancelTk? : Option IO.CancelToken)
+    (content := if p.content.endsWith "\n" then p.content else p.content ++ "\n") :
+    IO (Array (String × Json)) := do
   let lean ← p.leanMessages cancelTk?
-  let mut tool := toolMsgs
-  if p.headerSubstituted then
-    tool := tool.info "The imports did not match the environment's default header; the default header was substituted (ignore_imports=true)"
-  let content := if p.content.endsWith "\n" then p.content else p.content ++ "\n"
+  let tool := if p.headerSubstituted then
+    toolMsgs.info "The imports did not match the environment's default header; the default header was substituted (ignore_imports=true)"
+    else toolMsgs
   let fields := #[("content", Json.str content), ("lean_messages", toJson lean), ("tool_messages", toJson tool)]
+  let fields := p.sourceMap?.elim fields (fun positions => fields.push ("source_map", toJson positions))
   let total := (← nowMs) - started
   return fields.push ("timings", Json.mkObj (timings.push ("total_ms", toJson total)).toList)
 
+private def whereContains (decl : SynDecl) (pos : RawPos) : Bool :=
+  (do
+    let (part, _) ← decl.body?.bind attachedWherePart?
+    let start ← part.getPos?
+    let stop ← part.getTailPos?
+    return start.idx ≤ pos.idx && pos.idx ≤ stop.idx).getD false
+
+private partial def containsWrittenPosition (cmd : CmdInfo) (stx : Syntax) (pos : RawPos) : Bool :=
+  match invocationRange cmd stx with
+  | some (start, stop) => start ≤ pos.idx && pos.idx < stop
+  | none => stx.getArgs.any (fun child => containsWrittenPosition cmd child pos)
+
 /-- Filter messages from skipped proofs and provisional proofs excluded by the final selection. -/
 def restrictToSelection (p : Processed) (only? : Option ResolvedSelection)
-    (provisional? : Option ResolvedSelection := none) : Processed :=
+    (provisional? : Option ResolvedSelection := none) (keepWhereDecls : Bool := false) : Processed :=
   match only? with
   | none => p
   | some only =>
@@ -191,7 +205,8 @@ def restrictToSelection (p : Processed) (only? : Option ResolvedSelection)
           { c with messages := c.messages.filter fun m =>
               let pos := fm.ofPosition m.pos
               if m.severity == .error then
-                !provisionalProofs.any (proofContains · pos)
+                !provisionalProofs.any (proofContains · pos) &&
+                  !(keepWhereDecls && unselected.any (fun d => d.isTheorem && whereContains d pos))
               else !unselected.any (·.containsPos pos) } }
 where
   proofContains (decl : SynDecl) (pos : RawPos) : Bool :=
@@ -229,6 +244,7 @@ def discoverExpandedDeclarations (base : BaseEnv) (cfg : ProcessConfig) (parsed 
     return none
   let discoveryCfg := { cfg with
     skipExpandedProofs := .all
+    deferredProofs? := none
     skipEvaluations := true
     elaborateExamples := false
     mathlibOptions := false
@@ -254,24 +270,38 @@ def expandedProofKey (ns : Name) (decl : Syntax) (eraseMacroScopes := false) : N
   let name := qualifyDeclName ns id.getId
   declarationKeyAt (if eraseMacroScopes then name.eraseMacroScopes else name) id.getPos?
 
-private def restrictExpandedSelection (p : Processed) (all selected : Array Decl) : Processed := Id.run do
+private def restrictExpandedSelection (p : Processed) (all selected : Array Decl) (keepWhereDecls : Bool) :
+    Processed := Id.run do
   let keys := Std.HashSet.ofArray (selected.map (declarationKey ·))
   let byCommand := selected.foldl (fun (cmds : Std.HashMap Nat (Array Decl)) d =>
     cmds.insert d.cmd.index ((cmds.getD d.cmd.index #[]).push d)) {}
-  let skippedCommands := all.foldl (fun (cmds : Std.HashSet Nat) d =>
-    if d.syn.isTheorem && !keys.contains (declarationKey d) then cmds.insert d.cmd.index else cmds) {}
+  let skippedByCommand := all.foldl (fun (cmds : Std.HashMap Nat (Array SynDecl)) d =>
+    if d.syn.isTheorem && !keys.contains (declarationKey d) then
+      cmds.insert d.cmd.index ((cmds.getD d.cmd.index #[]).push d.syn)
+    else cmds) {}
   let cmds := p.cmds.map fun c => Id.run do
-    if !skippedCommands.contains c.index then return c
+    let some skipped := skippedByCommand[c.index]? | return c
     let selectedHere := byCommand.getD c.index #[]
     let written := declsInCommand c.index c.stx
     if selectedHere.isEmpty && !written.isEmpty && written.all (·.isTheorem) then
       return { c with messages := #[] }
+    let messages := if keepWhereDecls then c.messages.filter fun m =>
+      let pos := p.inputCtx.fileMap.ofPosition m.pos
+      if m.severity == .information || !skipped.any (whereContains · pos) then true
+      else
+        -- Generated sibling declarations can share a synthetic range. Prefer the source
+        -- positions of written macro arguments when an omitted where block supplied them.
+        let writtenWhere := skipped.any fun d =>
+          (d.body?.bind attachedWherePart?).any fun (part, _) => containsWrittenPosition c part pos
+        if writtenWhere then selectedHere.any (fun d => containsWrittenPosition c d.syn.decl pos)
+        else selectedHere.any (·.syn.containsPos pos)
+      else c.messages
     if Lean.version.minor ≥ 24 then
-      return { c with messages := c.messages.filter fun m => m.data.kind != `hasSorry || !m.data.hasSyntheticSorry }
+      return { c with messages := messages.filter fun m => m.data.kind != `hasSorry || !m.data.hasSyntheticSorry }
     -- Lean 4.21–4.23 omit the sorry expression from the warning. Declarations emitted by
     -- one macro may share a source position, so restore authored warnings by declaration.
-    let some warning := c.messages.find? (·.data.kind == `hasSorry) | return c
-    let mut messages := c.messages.filter (·.data.kind != `hasSorry)
+    let some warning := messages.find? (·.data.kind == `hasSorry) | return { c with messages }
+    let mut messages := messages.filter (·.data.kind != `hasSorry)
     for d in selectedHere do
       if d.directlyUsesSorry (includeSynthetic := false) then
         let pos := p.inputCtx.fileMap.toPosition ((d.syn.declId?.bind (·[0].getPos?)).getD d.syn.startPos)
@@ -295,7 +325,7 @@ private def processExpandedSelection (base : BaseEnv) (cfg : ProcessConfig) (con
     match byKey[declarationKey d]? with
     | some found => { found with userName := d.userName }
     | none => { d with name? := none }
-  let p := restrictExpandedSelection p actual checked
+  let p := restrictExpandedSelection p actual checked cfg.keepWhereDecls
   if !p.hasErrors then
     let keysAfter := (resolveElaboratedSelection p.inputCtx.fileMap sel actual).map (·.map (declarationKey ·))
     if keysAfter.toOption != some (selected.map (declarationKey ·)) then
@@ -314,7 +344,8 @@ def processDeclarations (base : BaseEnv) (cfg : ProcessConfig) (content : String
     let p ← runProcess base cfg content timeout
     let decls ← stableGeneratedNames <$> tryIO (collectElaboratedDecls p)
     return { processed := p, declarations := decls, generatedAliases := generatedAliases decls }
-  let parsed ← runProcess base { cfg with elaborate := false, skipProofs := .none, skipExpandedProofs := .none }
+  let parsed ← runProcess base { cfg with
+    elaborate := false, skipProofs := .none, skipExpandedProofs := .none, deferredProofs? := none }
     content timeout
   let mut discoveryMs := 0
   if let some (discovered, decls) ← discoverExpandedDeclarations base cfg parsed content timeout then
@@ -326,7 +357,7 @@ def processDeclarations (base : BaseEnv) (cfg : ProcessConfig) (content : String
   let reported ← if selection.scanned?.isSome then tryIO (collectDecls p) else pure #[]
   let only? ← selection.resolve sel reported
   let provisional? := selection.scanned?.bind fun _ => selection.selected?
-  let p := restrictToSelection p only? provisional?
+  let p := restrictToSelection p only? provisional? selection.config.keepWhereDecls
   let decls ← tryIO (collectDecls p)
   return {
     processed := { p with elabMs := discoveryMs + p.elabMs }
@@ -339,20 +370,37 @@ def check (base : BaseEnv) (args : Json) (cancelTk? : Option IO.CancelToken) : E
   let content ← Args.str args "content"
   let common ← CommonArgs.parse args
   let sel ← Selection.parse args
-  let cfg := common.toConfig cancelTk?
+  let deferred? ← if sel.isActive then some <$> IO.mkRef (some ({} : DeferredProofs)) else pure none
+  let cfg := { common.toConfig cancelTk? with deferredProofs? := deferred?, keepWhereDecls := sel.isActive }
   tryIO (trace "check: args parsed")
-  let { processed := p, declarations := decls, expandedSelection, .. } ←
-    processDeclarations base cfg content sel common.timeoutSeconds
+  let (selected, deferred) ← try
+    let selected ← processDeclarations base cfg content sel common.timeoutSeconds
+    let deferred ← match deferred? with
+      | some ref => (·.getD {}) <$> tryIO ref.get
+      | none => pure {}
+    pure (selected, deferred)
+  finally
+    -- Captured environments contain the elaborator that originally collected the proofs.
+    -- Break that reference cycle even if processing timed out or the selection failed.
+    if let some ref := deferred? then tryIO (ref.set none)
+  let { processed := p, declarations := decls, expandedSelection, .. } := selected
   tryIO (trace "check: decls collected")
-  let reports ← tryLeanIO common.timeoutSeconds (reportDecls p decls (cancelTk? := cancelTk?))
+  let replay? := if deferred.isEmpty then none else
+    some fun name => deferred[name]?.getD (pure none)
+  let reports ← tryLeanIO common.timeoutSeconds (reportDecls p decls (cancelTk? := cancelTk?) (replay? := replay?))
   tryIO (trace "check: decls reported")
   let mut tool : Msgs := {}
   for w in validationMessages reports do
     tool := tool.warning w
   if usesOpenPrivate p then
     tool := tool.warning "Candidate uses banned 'open private' command"
-  let visible (pos : RawPos) := !sel.isActive || decls.any fun d =>
-    d.syn.containsPos pos || (expandedSelection && d.cmd.startPos.idx ≤ pos.idx && pos.idx ≤ d.cmd.endPos.idx)
+  let ranges? := if sel.isActive then
+    let ranges := decls.foldl (init := #[]) fun ranges d =>
+      let ranges := ranges.push (d.syn.startPos, d.syn.endPos)
+      if expandedSelection then ranges.push (d.cmd.startPos, d.cmd.endPos) else ranges
+    some (SourceRangeIndex.ofRanges ranges)
+    else none
+  let visible (pos : RawPos) := ranges?.all (·.contains pos)
   let onlyCmds := if sel.isActive then some (Std.HashSet.ofArray (decls.map (·.cmd.index))) else none
   let owners? := if expandedSelection then some (Std.HashSet.ofArray (decls.filterMap (·.name?))) else none
   for i in ← tryLeanIO common.timeoutSeconds (goalInfos p onlyCmds visible owners? cancelTk?) do

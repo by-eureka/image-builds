@@ -1,4 +1,4 @@
-import EurekaEngine.Repair
+import EurekaEngine
 
 open Lean EurekaEngine
 
@@ -39,11 +39,17 @@ def repairEdits (env : Environment) : IO Unit := do
     repaired "append near a comment" source appended (appendTacticEdit source proof "done")
     repaired "keep the retained tactic's comment" source truncated (truncateSeqEdit source seq last)
     repaired "drop comments on removed tactics" source onlySkip (truncateSeqEdit source seq first)
-  let source := "by\n  skip\n  trivial"
-  let proof ← IO.ofExcept (Parser.runParserCategory env `term source)
-  let some seq := proof.getArgs.find? isTacticSeq | throw <| IO.userError "missing multiline sequence"
-  let #[first, _] := seqTactics seq | throw <| IO.userError "expected two lines"
-  repaired "delete whole tactic line" source "by\n  trivial" (deleteTacticEdit source first)
+  for (source, expected) in [
+      ("by\n  skip\n  trivial", "by\n  trivial"),
+      ("by\n  skip   \n  trivial", "by\n  trivial"),
+      ("by\n  skip -- keep α\n  trivial", "by\n  -- keep α\n  trivial"),
+      ("by\n  skip /- keep β -/\n  trivial", "by\n  /- keep β -/\n  trivial"),
+      ("by\n  skip   ", "by\n")] do
+    let proof ← IO.ofExcept (Parser.runParserCategory env `term source)
+    let some seq := proof.getArgs.find? isTacticSeq
+      | throw <| IO.userError "missing multiline sequence"
+    let some first := (seqTactics seq)[0]? | throw <| IO.userError "missing tactic to delete"
+    repaired "delete standalone tactic" source expected (deleteTacticEdit source first)
   for (source, expected) in [
       ("by skip; trivial", "by trivial"),
       ("by skip;trivial", "by trivial"),
@@ -108,6 +114,29 @@ private def runProofTool (tool : Tool) (base : BaseEnv) (source : String)
 private def passCount (result : Json) (stats pass : String) : IO Nat := do
   let counts ← IO.ofExcept (result.getObjVal? stats)
   IO.ofExcept (counts.getObjValAs? Nat pass)
+
+def simplifyTacticLayout (env : Environment) : IO Unit := do
+  let base := repairBase env
+  let some simplify := Tools.find? "simplify_theorems"
+    | throw <| IO.userError "simplify_theorems is not registered"
+  let comment := "-- keep α with its proof"
+  let header := "import Init\ntheorem pair : True ∧ True := by\n  constructor\n"
+  let input := header ++ s!"  · skip   \n    skip   \n    skip {comment}\n    exact True.intro\n" ++
+    "  · have spare : Nat := 7  \n    exact True.intro\n"
+  let output := header ++ s!"  ·\n    {comment}\n    exact True.intro\n  ·\n    exact True.intro\n"
+  let pass := "remove_unused_tactics"
+  let args := [("simplifications", toJson #[pass])]
+  for ending in ["\n", "\r\n"] do
+    let result ← runProofTool simplify base (input.replace "\n" ending) args
+    let content ← IO.ofExcept (result.getObjValAs? String "content")
+    let messages ← IO.ofExcept (result.getObjValAs? Msgs "lean_messages")
+    unless content == output.replace "\n" ending && messages.errors.isEmpty &&
+        (← passCount result "simplification_stats" pass) == 4 do
+      throw <| IO.userError s!"unexpected layout after deleting tactics: {repr content}"
+    let again ← runProofTool simplify base content args
+    unless (← IO.ofExcept (again.getObjValAs? String "content")) == content &&
+        (← passCount again "simplification_stats" pass) == 0 do
+      throw <| IO.userError s!"repeated simplification changed a finished proof: {again}"
 
 private def hasText (source fragment : String) : Bool := (source.splitOn fragment).length > 1
 
@@ -239,6 +268,20 @@ def terminalRepairBoundaries (env : Environment) : IO Unit := do
   run (s!"theorem answer : {statement} := by\n  have h : {statement} := by\n    sorry\n  exact h\n")
     tactic tactic s!"example : {statement} := answer\n"
 
+def terminalRepairLineEndings (env : Environment) : IO Unit := do
+  let base := repairBase env
+  let source := "import Init\ntheorem first : True ∧ True := ⟨sorry, sorry⟩\n" ++
+    "theorem second : True := sorry\n"
+  let expected := source.replace "sorry" "by (\nskip\ntrivial\n)"
+  let p ← process base {} source
+  let original : RepairState := { content := p.content, p, decls := ← collectDecls p }
+  for tactic in #["skip\ntrivial", "skip\r\ntrivial"] do
+    let result ← runRepairs base {} (original.select original.decls) #["apply_terminal_tactics"] #[tactic]
+    unless result.content == expected && result.p.content == expected && result.tool.errors.isEmpty &&
+        (result.stats.find? (·.1 == "apply_terminal_tactics")).any (·.2 == 3) &&
+        result.decls.all (fun decl => (declHealth result.p decl).clean) do
+      throw <| IO.userError s!"multiline terminal tactic lost a repair: {repr result.content}"
+
 def terminalRepairMacroProofs (env : Environment) : IO Unit := do
   let base := repairBase env
   let pass := "apply_terminal_tactics"
@@ -317,6 +360,54 @@ def terminalRepairMixedGoals (env : Environment) : IO Unit := do
       (← passCount rejected "repair_stats" "apply_terminal_tactics") == 0 &&
       (← IO.ofExcept (rejected.getObjValAs? String "content")) == header ++ "  skip\n" do
     throw <| IO.userError s!"an incomplete combination changed the proof: {rejected}"
+
+def batchedOpenGoalLookups (env : Environment) : IO Unit := do
+  let node (kind : Name) (start stop : Nat) (children : Array Syntax := #[]) :=
+    Syntax.node (.synthetic (RawPos.ofIdx start) (RawPos.ofIdx stop)) kind children
+  let tree := node `outer 2 20 #[
+    node `wide 4 14 #[node `first 8 12, node `ignored 9 10],
+    node `second 8 12, node `right 15 16, Syntax.node .none `unlocated #[]]
+  let positions := ((Array.range 24).map RawPos.ofIdx).reverse.push (RawPos.ofIdx 9)
+  let keep (n : Syntax) := n.getKind != `ignored
+  let indexed ← innermostAtPositions tree positions keep
+  for pos in positions do
+    unless indexed[pos.idx]? == innermostAt tree pos keep do
+      throw <| IO.userError s!"the range lookup changed the selected syntax at {pos.idx}"
+  unless (indexed[9]?.map Syntax.getKind) == some `first && indexed[21]?.isNone do
+    throw <| IO.userError "the range lookup lost the first overlapping node or widened a range"
+  for missing in [#[], #[RawPos.ofIdx 1], #[RawPos.ofIdx 22]] do
+    let empty ← innermostAtPositions tree missing keep
+    unless empty.isEmpty do throw <| IO.userError "a lookup outside the syntax selected a node"
+
+  let base := repairBase env
+  let measureLookup (pairs : Nat) : IO (Nat × Processed × Decl) := do
+    let source := "import Init\ntheorem pending : True := by\n" ++
+      String.join (List.replicate pairs ("  have h : True := by skip\n  clear h\n" ++
+        "  have h : True ∧ True := by constructor\n  clear h\n")) ++ "  trivial\n"
+    let processed ← process base {} source
+    let some pending := (← collectDecls processed).find? (·.userName == `pending)
+      | throw <| IO.userError "missing unfinished proof"
+    let start ← IO.getNumHeartbeats
+    let blocks ← openGoalBlocks processed pending
+    let cost := (← IO.getNumHeartbeats) - start
+    let counts := (blocks.qsort (fun a b => a.1.getPos?.getD 0 < b.1.getPos?.getD 0)).map (·.2)
+    unless counts == (Array.range (2 * pairs)).map (fun i => i % 2 + 1) do
+      throw <| IO.userError s!"the batched lookup returned the wrong goal counts: {counts}"
+    return (cost, processed, pending)
+  let (smallCost, processed, pending) ← measureLookup 24
+  let (largeCost, _, _) ← measureLookup 96
+  -- Count allocations inside the lookup. Quadrupling the inputs should stay well
+  -- below the sixteenfold growth of one full traversal per diagnostic.
+  unless largeCost < 8 * smallCost do
+    throw <| IO.userError s!"open goal lookup allocations grew from {smallCost} to {largeCost}"
+  let token ← IO.CancelToken.new
+  token.set
+  let .error (.runtime "lean worker timeout after 0.25s" (some "LeanTimeout")) ←
+    (tryLeanIO 0.25 (innermostAtPositions tree positions keep (some token))).run
+    | throw <| IO.userError "syntax lookup continued after cancellation"
+  let .error (.runtime "lean worker timeout after 0.25s" (some "LeanTimeout")) ←
+    (tryLeanIO 0.25 (openGoalBlocks processed pending (some token))).run
+    | throw <| IO.userError "open goal lookup continued after cancellation"
 
 def nestedOpenGoalRepairs (env : Environment) : IO Unit := do
   let base := repairBase env
@@ -570,6 +661,48 @@ def simplifyAlternatives (env : Environment) : IO Unit := do
       !(← process base {} (text ++ "example : useIt = 7 := rfl\n")).hasErrors do
     throw <| IO.userError s!"renaming a binder changed a caller's value: {renamed}"
 
+def simplifyProofDependencies (env : Environment) : IO Unit := do
+  let base := repairBase env
+  let preamble := "import Init\naxiom existing : True\naxiom extra : True\n" ++
+    "theorem indirect : True := extra\ntheorem unfinished : True := by sorry\n"
+  let cases : List (String × String × Nat × Array Name × Bool) := [
+    ("True.intro", "extra", 0, #[], false),
+    ("True.intro", "indirect", 0, #[], false),
+    ("True.intro", "unfinished", 0, #[], false),
+    ("existing", "extra", 0, #[`existing], false),
+    ("existing", "existing", 1, #[`existing], false),
+    ("existing", "True.intro", 1, #[], false),
+    ("unfinished", "unfinished", 1, #[], true),
+    ("unfinished", "True.intro", 1, #[], false)]
+  for (first, fallback, count, expectedAxioms, usesSorry) in cases do
+    let haveLine := s!"  | have h : True := {first}\n    exact h\n"
+    let source := preamble ++ "theorem target : True := by\n  first\n" ++ haveLine ++
+      s!"  | exact {fallback}\ntheorem dependent : True := target\n"
+    for simplification in ["remove_unused_haves", "remove_unused_tactics"] do
+      let result ← runProofTool simplifyTheorems base source [
+        ("names", toJson #["target"]), ("simplifications", toJson #[simplification])]
+      let edited ← IO.ofExcept (result.getObjValAs? String "content")
+      let keptExpected := if count == 0 then edited == source else !hasText edited "have h"
+      unless keptExpected &&
+          (← passCount result "simplification_stats" simplification) == count do
+        throw <| IO.userError s!"unexpected proof edit for {first}, {fallback}: {result}"
+      let p ← process base {} edited
+      let declarations ← collectElaboratedDecls p
+      let reports ← reportDecls p (declarations.filter fun d => #[`target, `dependent].contains d.userName)
+      unless !p.hasErrors && reports.size == 2 &&
+          reports.all (fun r => r.usesSorry == usesSorry && r.badAxioms == expectedAxioms) do
+        throw <| IO.userError s!"the edit changed the audited proof dependencies: {edited}"
+
+  let callers := "import Init\nset_option linter.unusedVariables true\naxiom extra : True\n" ++
+    "theorem saved (arg unused : Nat) : True := True.intro\n" ++
+    "theorem caller : True := by first | exact saved (arg := 1) 2 | exact extra\n"
+  let renamed ← runProofTool simplifyTheorems base callers [
+    ("names", toJson #["saved"]), ("simplifications", toJson #["rename_unused_vars"])]
+  unless (← IO.ofExcept (renamed.getObjValAs? String "content")) ==
+      callers.replace "arg unused" "arg _" &&
+      (← passCount renamed "simplification_stats" "rename_unused_vars") == 1 do
+    throw <| IO.userError s!"a binder edit introduced an axiom in its caller: {renamed}"
+
 def suggestedProofEdits (env : Environment) : IO Unit := do
   let base := repairBase env
   let opening := "import Init\nnamespace Ω\ntheorem sum («🪶» : Nat) : «🪶» + 0 = «🪶» := by "
@@ -672,6 +805,61 @@ def insertWrittenMacroPlaceholders (env : Environment) : IO Unit := do
   let rejected ← run changing []
   unless (← content rejected) == changing && (← passCount rejected "repair_stats" pass) == 0 do
     throw <| IO.userError s!"the repair changed the theorem's signature: {rejected}"
+
+def repairPrefixedGeneratedProof (env : Environment) : IO Unit := do
+  let base := repairBase env
+  let header := r#"import Init
+macro "paired " a:ident b:ident " from " p:term " and " q:term : command =>
+  `(section
+    theorem $a : True := $p
+    theorem $b : True := $q
+  end)
+"#
+  for (proof, holes) in [("True.intro", 0), ("sorry", 1)] do
+    let source := header ++ s!"paired finished finished.pending from {proof} and (by skip)\n"
+    let expected := source.replace "(by skip)" "(by skip; sorry)"
+    for selection in [("names", toJson #["finished.pending"]), ("indices", toJson #[(-1 : Int)])] do
+      let result ← runProofTool repairProofs base source
+        [("repairs", toJson #["insert_sorries"]), selection]
+      let output ← IO.ofExcept (result.getObjValAs? String "content")
+      let okay ← IO.ofExcept (result.getObjValAs? Bool "okay")
+      unless output == expected && okay && (← passCount result "repair_stats" "insert_sorries") == 1 do
+        throw <| IO.userError s!"could not repair the selected sibling: {result}"
+      let repaired ← process base {} output
+      let #[finished, pending] ← collectElaboratedDecls repaired
+        | throw <| IO.userError "the command did not emit both siblings"
+      unless (declHealth repaired finished).sorries == holes && (declHealth repaired pending).sorries == 1 do
+        throw <| IO.userError "a sibling's proof hole was attributed to the wrong declaration"
+      let unindexed := { finished with commandAuxiliaries? := none }
+      unless (declHealth repaired unindexed).sorries == holes do
+        throw <| IO.userError "the fallback counted holes from a named sibling"
+
+def sharedExtraneousTactics (env : Environment) : IO Unit := do
+  let base := repairBase env
+  let pass := "remove_extraneous_tactics"
+  let run (source : String) := runProofTool repairProofs base source [("repairs", toJson #[pass])]
+  let mixed := "import Init\ntheorem mixed : True ∧ 1 = 1 := by\n" ++
+    "  constructor\n  all_goals\n    try exact True.intro\n    rfl\n"
+  let retained ← run mixed
+  let errors ← IO.ofExcept (retained.getObjValAs? Msgs "lean_messages")
+  unless (← IO.ofExcept (retained.getObjValAs? String "content")) == mixed &&
+      !(← IO.ofExcept (retained.getObjValAs? Bool "okay")) &&
+      (← passCount retained "repair_stats" pass) == 0 &&
+      errors.errors.size == 1 && errors.errors.all (fun e => hasText e.toLower "no goals") do
+    throw <| IO.userError s!"trimming a shared block took away a live tactic: {retained}"
+
+  let repeated := "import Init\ntheorem finished : True ∧ True := by\n" ++
+    "  constructor\n  all_goals\n    trivial -- keep α\n    exact True.intro\n"
+  let corrected := repeated.replace "    exact True.intro\n" ""
+  let trimmed ← run repeated
+  unless (← IO.ofExcept (trimmed.getObjValAs? String "content")) == corrected &&
+      (← IO.ofExcept (trimmed.getObjValAs? Bool "okay")) &&
+      (← passCount trimmed "repair_stats" pass) == 1 do
+    throw <| IO.userError s!"one edit was expected for the repeated diagnostic: {trimmed}"
+  let rerun ← run corrected
+  unless (← IO.ofExcept (rerun.getObjValAs? String "content")) == corrected &&
+      (← passCount rerun "repair_stats" pass) == 0 do
+    throw <| IO.userError s!"a completed shared proof changed on the second repair: {rerun}"
 
 def removeExtraneousMacroTactics (env : Environment) : IO Unit := do
   let base := repairBase env

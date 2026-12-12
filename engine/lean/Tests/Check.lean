@@ -86,6 +86,47 @@ def diagnosticDeadlines : IO Unit := do
     unless (← token.isSet) && !(← pendingRendered.get) do
       throw <| IO.userError "cancellation did not stop at the active diagnostic"
 
+def asyncProofDiagnostics (base : BaseEnv) : IO Unit := do
+  let source := "import Init\nset_option Elab.async true\n" ++
+    "theorem finished : True := by trivial\n" ++
+    "theorem pending : False := by skip\n" ++
+    "#check finished\n" ++
+    "theorem after : True := by exact finished\n"
+  let token ← IO.CancelToken.new
+  let p ← process base { cancelTk? := some token } source
+  let messages ← p.leanMessages
+  let some pending := p.cmds[2]? | throw <| IO.userError "missing pending declaration"
+  unless pending.messages.size == 1 && pending.messages[0]!.severity == .error &&
+      messages.errors.size == 1 && (rtrim messages.errors[0]!).endsWith "unsolved goals\n⊢ False" &&
+      messages.infos.size == 1 && (rtrim messages.infos[0]!).endsWith "finished : True" do
+    throw <| IO.userError s!"incorrect asynchronous proof diagnostics: {toJson messages}"
+  let fm := p.inputCtx.fileMap
+  let hover := pending.stx.getTailPos?.getD pending.endPos
+  unless pending.trees.any fun tree => !(tree.goalsAt? fm hover).isEmpty do
+    throw <| IO.userError "the asynchronous command lost its tactic info"
+  unless p.state.snapshotTasks.isEmpty && p.state.infoState.lazyAssignment.isEmpty do
+    throw <| IO.userError "finished command tasks were kept in the final state"
+
+def asyncCommandCancellation (base : BaseEnv) : IO Unit := do
+  let p ← process base {} "import Init\n"
+  let request ← IO.CancelToken.new
+  let proof ← IO.CancelToken.new
+  let proofCancelled ← IO.mkRef false
+  let action := p.runCmd (cancelTk? := some request) do
+    let task ← BaseIO.asTask (prio := .dedicated) do
+      let limit := (← IO.monoMsNow) + 2000
+      while !(← proof.isSet) && (← IO.monoMsNow) < limit do
+        IO.sleep 5
+      proofCancelled.set (← proof.isSet)
+      return (default : Language.SnapshotTree)
+    Elab.Command.logSnapshotTask { stx? := none, cancelTk? := some proof, task }
+    request.set
+  let .error (.runtime "lean worker timeout after 1.0s" (some "LeanTimeout")) ←
+    (tryLeanIO 1 action).run
+    | throw <| IO.userError "the cancelled command did not report a timeout"
+  unless ← proofCancelled.get do
+    throw <| IO.userError "the command returned before its proof observed cancellation"
+
 def diagnosticTiming (base : BaseEnv) : IO Unit := do
   let processed ← process base {} "import Init\n"
   let renderedAt ← IO.mkRef 0
@@ -268,7 +309,12 @@ end Claims
     |>.replace "#[a, b, c]" "#[c, a, b]"
   let (okay, failed, _, lean) ← run base usesPending [("names", toJson #["good"])]
   unless okay && failed == #["Claims.good"] && lean.isEmpty do
-    throw <| IO.userError s!"a selected declaration lost its dependency on a skipped proof: {failed}, {repr lean}"
+    throw <| IO.userError s!"a generated dependency's authored sorry was missed: {failed}, {repr lean}"
+  let usesComplete := usesPending.replace "False.elim $pending" "$pending"
+    |>.replace "$pending : False := by sorry" "$pending : True := trivial"
+  let (okay, failed, tool, lean) ← run base usesComplete [("names", toJson #["good"])]
+  unless okay && failed.isEmpty && tool.isEmpty && lean.isEmpty do
+    throw <| IO.userError s!"a complete generated dependency failed: {failed}, {repr tool}, {repr lean}"
   let (okay, failed, tool, lean) ← run base source
     [("names", toJson #["Claims.good.pending"]), ("indices", toJson (#[-2, -2] : Array Int))]
   unless okay && failed == #["Claims.good.pending"] && lean.warnings.size == 1 && lean.errors.isEmpty &&
@@ -350,6 +396,13 @@ emitTwo
     | throw <| IO.userError "the selected generated proof did not run"
   unless ← token.isSet do throw <| IO.userError "the selected tactic never set the cancellation token"
 
+  let dependent := cancellable.replace "theorem $second : True := trivial" "theorem $second : True := $first"
+  let token ← IO.CancelToken.new
+  let args := Json.mkObj ([("content", toJson dependent), ("names", toJson #["second"])] ++ strict)
+  let .error (.runtime _ (some "LeanTimeout")) ← (check strictBase args (some token)).run
+    | throw <| IO.userError "the audit ignored cancellation from a required proof"
+  unless ← token.isSet do throw <| IO.userError "the required proof never set the cancellation token"
+
   let changing := r#"import Lean
 open Lean Elab Command
 elab "emitDependent" : command => do
@@ -365,6 +418,228 @@ emitDependent
   let args := Json.mkObj ([("content", toJson changing), ("indices", toJson (#[0, 1] : Array Int))] ++ strict)
   let .error (.user "The selected declarations changed during elaboration") ← (check strictBase args none).run
     | throw <| IO.userError "replay silently accepted a different declaration for an index"
+
+def checkSharedGoalDiagnostics (base : BaseEnv) : IO Unit := do
+  let leftAndRight := "case left\n⊢ True\n\ncase right\n⊢ 1 = 1"
+  let cases := [
+    ("True ∧ 1 = 1", "  constructor\n  all_goals sorry\n", "4:12", "sorry", leftAndRight),
+    ("True ∧ 1 = 1", "  constructor <;> sorry\n", "3:18", "sorry", leftAndRight),
+    ("True ∧ 1 = 1", "  constructor\n  all_goals exact (sorry)\n", "4:19", "sorry",
+      "⊢ True\n\n⊢ 1 = 1"),
+    ("True ∧ True", "  constructor\n  all_goals exact sorry\n", "4:18", "sorry", "⊢ True"),
+    ("(1 = 2) ∧ (3 = 4)", "  constructor\n  all_goals rfl\n", "4:12", "error",
+      "case left\n⊢ 1 = 2\n\ncase right\n⊢ 3 = 4"),
+    ("(1 = 1) ∧ (3 = 4)", "  constructor\n  all_goals rfl\n", "4:12", "error", "case right\n⊢ 3 = 4"),
+    ("(1 = 2) ∧ (3 = 3)", "  constructor <;> rfl\n", "3:18", "error", "case left\n⊢ 1 = 2"),
+    ("True ∧ False", "  constructor\n  all_goals exact True.intro\n", "4:12", "error", "case right\n⊢ False")]
+  for (statement, proof, location, kind, goals) in cases do
+    let source := s!"import Init\ntheorem repeated : {statement} := by\n{proof}" ++
+      "theorem unselected : False := by sorry\n"
+    let args := Json.mkObj [("content", toJson source), ("names", toJson #["repeated"])]
+    let .ok row ← (check base args none).run
+      | throw <| IO.userError s!"could not check {proof}"
+    let tool ← IO.ofExcept (row.getObjValAs? Msgs "tool_messages")
+    let lean ← IO.ofExcept (row.getObjValAs? Msgs "lean_messages")
+    let failed ← IO.ofExcept (row.getObjValAs? (Array String) "failed_declarations")
+    let expected := s!"-:{location}: info: unsolved goals at {kind}:\n{goals}"
+    unless failed == #["repeated"] && tool.infos == #[expected] &&
+        lean.errors.isEmpty == (kind == "sorry") do
+      throw <| IO.userError s!"wrong goals for {proof}: {failed}, {repr tool}, {repr lean}"
+
+def checkSelectedWhereDeclarations (base : BaseEnv) : IO Unit := do
+  let written := r#"import Init
+theorem enclosing (n : Nat) : n = n := by exact True.intro
+where innerProof := Eq.refl n
+theorem target : (1 : Nat) = 1 := enclosing.innerProof 1
+"#
+  let generated := r#"import Init
+macro "provide " name:ident inner:ident " from " proof:term : command =>
+  `(theorem $name : True := $inner:ident
+    where $inner:ident : True := $proof)
+provide enclosing innerProof from trivial
+theorem target : True := enclosing.innerProof
+"#
+  let equation := r#"import Init
+theorem enclosing : (n : Nat) → n = n
+  | n => innerProof n
+where innerProof (n : Nat) : n = n := rfl
+theorem target : (1 : Nat) = 1 := enclosing.innerProof 1
+"#
+  let siblings := r#"import Init
+open Lean
+macro "provideTwo " ignored:term " and " selected:term : command => do
+  let enclosing := mkIdent `enclosing
+  let inner := mkIdent `innerProof
+  let target := mkIdent `target
+  let a ← `(command| theorem $enclosing : True := $inner:ident
+    where $inner:ident : True := $ignored)
+  let b ← `(command| theorem $target : True := $selected)
+  return ⟨mkNullNode #[a, b]⟩
+provideTwo (by exact Nat.zero) and trivial
+"#
+  let incomplete := "Declaration 'target' is incomplete (uses 'sorry' or has errors)"
+  let cases : List (String × Array String) :=
+    [(written, #[]), (generated, #[]), (equation, #[]), (siblings, #[]),
+      (generated.replace "from trivial" "from (by sorry)", #[incomplete]),
+      (generated.replace "from trivial" "from (by exact Nat.zero)", #[incomplete]),
+      (generated.replace "from trivial" "from (by exact Nat.zero)"
+        |>.replace ":= enclosing.innerProof" ":= trivial", #[])]
+  for (content, warnings) in cases do
+    for selector in [("names", toJson #["target"]), ("indices", toJson (#[-1] : Array Int))] do
+      let args := Json.mkObj [("content", toJson content), selector]
+      let .ok row ← (check base args none).run
+        | throw <| IO.userError s!"selected where check rejected {args}"
+      let okay ← IO.ofExcept (row.getObjValAs? Bool "okay")
+      let failed ← IO.ofExcept (row.getObjValAs? (Array String) "failed_declarations")
+      let tool ← IO.ofExcept (row.getObjValAs? Msgs "tool_messages")
+      let lean ← IO.ofExcept (row.getObjValAs? Msgs "lean_messages")
+      let expected := if warnings.isEmpty then #[] else #["target"]
+      unless okay && failed == expected && lean.isEmpty && tool.warnings == warnings &&
+          tool.infos.isEmpty do
+        throw <| IO.userError s!"incorrect result for a selected where dependency: {row}"
+
+  let broken := siblings.replace "and trivial" "and (by exact Nat.succ)"
+  let args := Json.mkObj [("content", toJson broken), ("names", toJson #["target"])]
+  let .ok row ← (check base args none).run
+    | throw <| IO.userError "checking the selected generated proof failed"
+  let lean ← IO.ofExcept (row.getObjValAs? Msgs "lean_messages")
+  let failed ← IO.ofExcept (row.getObjValAs? (Array String) "failed_declarations")
+  let okay ← IO.ofExcept (row.getObjValAs? Bool "okay")
+  unless !okay && failed == #["target"] && lean.errors.size == 1 &&
+      (lean.errors[0]!.splitOn "Nat.succ").length > 1 do
+    throw <| IO.userError s!"the selected proof lost its error in a shared macro invocation: {row}"
+
+def checkRemainingGoals (base : BaseEnv) : IO Unit := do
+  let run (source : String) (names failed : Array String) (pos goals : String) := do
+    let fields := [("content", toJson source)]
+    let args := Json.mkObj (fields ++ if names.isEmpty then [] else [("names", toJson names)])
+    let .ok row ← (check base args none).run
+      | throw <| IO.userError s!"check rejected {source}"
+    let lean ← IO.ofExcept (row.getObjValAs? Msgs "lean_messages")
+    let tool ← IO.ofExcept (row.getObjValAs? Msgs "tool_messages")
+    let actual ← IO.ofExcept (row.getObjValAs? (Array String) "failed_declarations")
+    unless actual == failed && lean.errors.size == failed.size &&
+        tool.infos == #[s!"-:{pos}: info: unsolved goals at error:\n{goals}"] do
+      throw <| IO.userError s!"wrong remaining goals for {source}: {actual}, {repr lean}, {repr tool}"
+  let cases := [
+    ("theorem missing : True ∧ 1 = 1 := by\n  constructor\n  · exact True.intro",
+      "2:34", "case right\n⊢ 1 = 1"),
+    ("theorem missing (x : Nat) : x = x ∧ x + 0 = x := by\n  constructor",
+      "2:49", "case left\nx : Nat\n⊢ x = x\n\ncase right\nx : Nat\n⊢ x + 0 = x")]
+  for (proof, pos, goals) in cases do
+    let source := s!"import Init\n{proof}\ntheorem skipped : False := by trivial\n"
+    run source #["missing"] #["missing"] pos goals
+  let generated := r#"import Init
+open Lean
+macro "unfinishedPair " firstName:ident secondName:ident : command => do
+  let firstDecl ← `(command| theorem $firstName : True ∧ 1 = 1 := by
+    constructor
+    · trivial)
+  let secondDecl ← `(command| theorem $secondName : True ∧ 2 = 2 := by
+    constructor
+    · trivial)
+  return ⟨mkNullNode #[firstDecl, secondDecl]⟩
+unfinishedPair firstWork secondWork
+"#
+  let first := "case right\n⊢ 1 = 1"
+  let second := "case right\n⊢ 2 = 2"
+  run generated #[] #["firstWork", "secondWork"] "11:0" (first ++ "\n\n" ++ second)
+  run generated #["firstWork"] #["firstWork"] "11:0" first
+  run generated #["secondWork"] #["secondWork"] "11:0" second
+
+def checkSelectedDependencies (base : BaseEnv) : IO Unit := do
+  let source := r#"import Init
+namespace Scoped
+axiom foreignProof : True
+section
+variable {P : Prop} (h : P)
+include h in
+private theorem contextual : P := h
+end
+theorem actual : True := WITNESS
+mutual
+  theorem helper : True := contextual actual
+  theorem unrelated : False := by exact Nat.zero
+end
+theorem target : True := helper
+end Scoped
+"#
+  let target := "Scoped.target"
+  let incomplete := s!"Declaration '{target}' is incomplete (uses 'sorry' or has errors)"
+  let disallowed := s!"In '{target}': Axiom 'Scoped.foreignProof' is not in the allowed set of standard axioms"
+  let cases : List (String × Array String) :=
+    [("trivial", #[]), ("sorry", #[incomplete]), ("by exact Nat.zero", #[incomplete]),
+      ("foreignProof", #[disallowed])]
+  let selectors := [[("names", toJson #[target])], [("indices", toJson (#[-1] : Array Int))]]
+  for (witness, warnings) in cases do
+    for selector in selectors do
+      let content := source.replace "WITNESS" witness
+      let args := Json.mkObj (("content", toJson content) :: selector)
+      let .ok row ← (check base args none).run
+        | throw <| IO.userError s!"dependency check rejected {args}"
+      let actual ← IO.ofExcept (row.getObjValAs? (Array String) "failed_declarations")
+      let okay ← IO.ofExcept (row.getObjValAs? Bool "okay")
+      let lean ← IO.ofExcept (row.getObjValAs? Msgs "lean_messages")
+      let tool ← IO.ofExcept (row.getObjValAs? Msgs "tool_messages")
+      let expected := if warnings.isEmpty then #[] else #[target]
+      unless okay && actual == expected && lean.isEmpty && tool.warnings == warnings &&
+          tool.infos.isEmpty do
+        throw <| IO.userError s!"incorrect dependency verdict with {witness}: {row}"
+
+  let auxiliary := r#"import Init
+axiom foreignProof : True
+theorem helper : True := innerProof
+where innerProof : True := foreignProof
+theorem target : True := helper
+"#
+  let args := Json.mkObj [("content", toJson auxiliary), ("names", toJson #["target"])]
+  let .ok row ← (check base args none).run
+    | throw <| IO.userError "dependency check rejected a helper with a nested declaration"
+  let actual ← IO.ofExcept (row.getObjValAs? (Array String) "failed_declarations")
+  let lean ← IO.ofExcept (row.getObjValAs? Msgs "lean_messages")
+  let tool ← IO.ofExcept (row.getObjValAs? Msgs "tool_messages")
+  unless actual == #["target"] && lean.isEmpty &&
+      tool.warnings == #["In 'target': Axiom 'foreignProof' is not in the allowed set of standard axioms"] do
+    throw <| IO.userError s!"the helper's nested assumption was missed: {row}"
+
+def checkPrintedAxioms (base : BaseEnv) : IO Unit := do
+  let source := r#"import Init
+namespace Claims
+axiom extra : True
+private theorem helper : True := WITNESS
+#print axioms helper
+theorem target : True := helper
+axiom relation : helper = helper
+#print axioms target
+#print axioms relation
+end Claims
+"#
+  for (witness, expected) in [("trivial", #[]), ("by sorry", #["Claims.target"]),
+      ("extra", #["Claims.target"])] do
+    let args := [("content", toJson (source.replace "WITNESS" witness))]
+    let .ok full ← (check base (Json.mkObj args) none).run
+      | throw <| IO.userError "the full-file axiom command was rejected"
+    let .ok selected ← (check base (Json.mkObj (("names", toJson #["target"]) :: args)) none).run
+      | throw <| IO.userError "the selected axiom command was rejected"
+    let fullMsgs ← IO.ofExcept (full.getObjValAs? Msgs "lean_messages")
+    let selectedMsgs ← IO.ofExcept (selected.getObjValAs? Msgs "lean_messages")
+    let okay ← IO.ofExcept (selected.getObjValAs? Bool "okay")
+    let failed ← IO.ofExcept (selected.getObjValAs? (Array String) "failed_declarations")
+    unless okay && failed == expected && selectedMsgs.errors.isEmpty &&
+        fullMsgs.infos.size == 3 && selectedMsgs.infos == fullMsgs.infos do
+      throw <| IO.userError s!"selected axiom output disagreed for {witness}: {selected}"
+  let moduleSource := "module\n" ++ (source.replace "WITNESS" "trivial")
+  let strict ← loadStrictHeaders base {} #[moduleSource]
+  let args := [("content", toJson moduleSource), ("ignore_imports", toJson false)]
+  let .ok full ← (check strict (Json.mkObj args) none).run
+    | throw <| IO.userError "the module axiom command was rejected"
+  let .ok selected ← (check strict (Json.mkObj (("names", toJson #["target"]) :: args)) none).run
+    | throw <| IO.userError "the selected module axiom command was rejected"
+  let fullMsgs ← IO.ofExcept (full.getObjValAs? Msgs "lean_messages")
+  let selectedMsgs ← IO.ofExcept (selected.getObjValAs? Msgs "lean_messages")
+  unless selectedMsgs.errors == fullMsgs.errors && selectedMsgs.infos == fullMsgs.infos &&
+      (if Lean.version.minor < 30 then fullMsgs.errors.size == 3 else fullMsgs.infos.size == 3) do
+    throw <| IO.userError s!"the selected result changed Lean's module axiom command: {selected}"
 
 def checkDiagnostics (base : BaseEnv) : IO Unit := do
   let run (src : String) (options : List (String × Json) := []) := do
@@ -542,6 +817,25 @@ def declarationAttribution (base : BaseEnv) : IO Unit := do
   unless failed == #[`Reports.ordinary, `Reports.hidden, `Nat.add_comm] do
     throw <| IO.userError s!"incorrect failed declarations: {failed}"
 
+def commandConstantInventory (base : BaseEnv) : IO Unit := do
+  let source := "import Init\nnamespace Reports\ninductive Tag where\n  | first\n  | last\n" ++
+    "private theorem hidden : True := trivial\nexample : True := hidden\n" ++
+    "def final : Tag := .last\nend Reports\n"
+  let processed ← process base { elaborateExamples := true } source
+  if processed.hasErrors then throw <| IO.userError "the command inventory fixture did not elaborate"
+  for cmd in processed.cmds do
+    let expected := (localConstants cmd.envAfter).filter (!isLocalConstant cmd.envBefore ·)
+    unless cmd.newConsts == expected do
+      throw <| IO.userError s!"command {cmd.index} added {cmd.newConsts}, expected {expected}"
+  let names := processed.cmds.flatMap (·.newConsts)
+  unless names.contains `Reports.Tag.casesOn && names.contains `Reports.final do
+    throw <| IO.userError "the inventory missed a generated recursor or a later definition"
+  let some exampleCmd := processed.cmds.find? (·.exampleEnv?.isSome)
+    | throw <| IO.userError "the example did not elaborate in its own environment"
+  let some (name, env) := exampleCmd.exampleEnv? | throw <| IO.userError "missing example environment"
+  unless env.contains name && !processed.state.env.contains name && exampleCmd.newConsts.isEmpty do
+    throw <| IO.userError "the example changed the surrounding command inventory"
+
 def importHandling (base : BaseEnv) : IO Unit := do
   let body := "def SelectedEnv := Lean.Environment\n"
   let source := "import Lean.Environment\n" ++ body
@@ -557,6 +851,17 @@ def importHandling (base : BaseEnv) : IO Unit := do
   unless substituted.headerSubstituted && substituted.content == base.headerText ++ "\n" ++ body &&
       !substituted.importEnv.contains ``Lean.Environment && substituted.hasErrors do
     throw <| IO.userError "the default import policy used an environment from a previous request"
+
+  let proof := "example : True := trivial\n"
+  let prefixes : List (String × Position) := [
+    ("/- License\r\n  /- nested -/\r\n-/\r\nimport Lean.Environment\r\n\r\n", ⟨6, 0⟩),
+    ("/- α -/ import Lean.Environment ", ⟨1, 32⟩)]
+  for (header, input) in prefixes do
+    let result ← process base {} (header ++ proof)
+    let some positions := result.sourceMap? | throw <| IO.userError "substituted input had no source map"
+    unless positions.input = input ∧ positions.content = ⟨2, 0⟩ ∧
+        result.content = base.headerText ++ "\n" ++ proof ∧ !result.hasErrors do
+      throw <| IO.userError s!"the replaced import header displaced the original body: {toJson positions}"
 
   let rejected ← process loaded { ignoreImports := false } missing
   let messages ← rejected.leanMessages

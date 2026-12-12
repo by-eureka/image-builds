@@ -87,7 +87,7 @@ def mergeDecls (doc : Nat) (p : Processed) : IO (Array MergeDecl) := do
     let some ci := d.env.find? n | continue
     -- Complete on its own: no error inside it and no sorry in its own proof.
     let hasError := d.cmd.messages.any fun m => m.severity == .error && d.syn.containsPos (fm.ofPosition m.pos)
-    let clean := !hasError && !constUsesSorry d.env n d.cmd.newConsts
+    let clean := !hasError && !d.directlyUsesSorry
     let locals (e : Expr) := e.getUsedConstants.filter fun c => isLocalConstant d.env c && c != n
     let deps := (locals ci.type ++ ((constValue? ci).map locals).getD #[]).map userFacingName
     out := out.push {

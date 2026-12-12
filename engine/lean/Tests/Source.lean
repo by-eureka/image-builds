@@ -9,6 +9,38 @@ private def eqValue [BEq α] [Repr α] (label : String) (actual expected : α) :
   unless actual == expected do
     throw <| IO.userError s!"{label}: expected {repr expected}, got {repr actual}"
 
+private structure CollidingKey where
+  id : Nat
+deriving BEq, Repr
+
+private instance : Hashable CollidingKey where
+  hash _ := 0
+
+private def expectAddedKeys [BEq α] [Hashable α] [Repr α] (label : String)
+    (before after : PHashMap α Nat) : IO Unit := do
+  let expected := (after.toArray.filter (!before.contains ·.1)).map Prod.fst
+  eqValue label (addedMapKeys before after) expected
+
+def addedPersistentMapKeys : IO Unit := do
+  let names := (Array.range 64).map (Name.num `Fixture ·)
+  let initial := names.foldl (fun (map : PHashMap Name Nat) name => map.insert name 1) {}
+  let changed := (initial.insert names[15]! 2).insert `Fixture.added 3
+  let separate : PHashMap Name Nat := ({} : PHashMap Name Nat).insert `Fixture.added 4
+    |>.insert names[0]! 1 |>.insert `Fixture.unrelated 5
+  expectAddedKeys "a shared map has no added keys" initial initial
+  expectAddedKeys "only new keys from a changed branch" initial changed
+  expectAddedKeys "keys across independent maps" changed separate
+  expectAddedKeys "all keys from an empty baseline" {} initial
+  expectAddedKeys "a removed branch adds no keys" initial {}
+
+  let insert (map : PHashMap CollidingKey Nat) (i : Nat) := map.insert ⟨i⟩ i
+  let singleton := insert {} 0
+  let colliding := (Array.range 12).foldl insert singleton
+  expectAddedKeys "an entry becomes a collision subtree" singleton colliding
+  expectAddedKeys "new and replaced keys in a collision"
+    colliding ((insert colliding 12).insert ⟨3⟩ 50)
+  expectAddedKeys "collision traversal retains the new map's order" {} colliding
+
 def sourceEdits : IO Unit := do
   let src := "αβ\n  x𝔸y\n"
   let pos := RawPos.ofIdx
@@ -31,7 +63,7 @@ def sourceEdits : IO Unit := do
   eqValue "position at a multibyte insertion moves with its original text" (editedPosition? edits 4) (some 6)
   eqValue "surviving position after a skipped edit" (editedPosition? edits 5) (some 7)
 
-  eqValue "line ends are byte offsets" (lineEnds src) #[4, 13]
+  eqValue "line ends are byte offsets including the final empty line" (lineEnds src) #[4, 13, 14]
   eqValue "unterminated final line" (lineEnds "a\nβ") #[1, 4]
   eqValue "empty file" (lineEnds "") #[0]
   eqValue "preserve field after short identifier" (rewrittenIdent `item.proof `A.item `A.renamed) "renamed.proof"
@@ -49,6 +81,32 @@ def sourceEdits : IO Unit := do
   eqValue "generated lemma avoids existing names" (freshLemmaName #["h", "h_2", "h_1"] "h") "h_3"
   eqValue "free lemma name" (freshLemmaName #["h_1"] "h") "h"
 
+def indexedSourceRanges : IO Unit := do
+  let rows : Array (String × Option (RawPos × RawPos)) := #[
+    ("outer", some (⟨4⟩, ⟨9⟩)), ("first", some (⟨6⟩, ⟨6⟩)),
+    ("before", some (⟨2⟩, ⟨3⟩)), ("second", some (⟨4⟩, ⟨5⟩)),
+    ("generated", none), ("third", some (⟨4⟩, ⟨5⟩)), ("after", some (⟨7⟩, ⟨8⟩))]
+  let index := LocatedInfo.index rows Prod.snd
+  let names (found : Array (LocatedInfo (String × Option (RawPos × RawPos)))) :=
+    found.map (·.info.1)
+  eqValue "contained ranges keep elaboration order and both boundaries"
+    (names (LocatedInfo.within index 4 6)) #["first", "second", "third"]
+  eqValue "a diagnostic may extend beyond the end of the body"
+    (names (LocatedInfo.within index 4 6 (containEnd := false)))
+    #["outer", "first", "second", "third"]
+  eqValue "a range beyond the last source position is empty"
+    (names (LocatedInfo.within index 10 14)) #[]
+
+def coveredDiagnosticPositions : IO Unit := do
+  let ranges : Array (RawPos × RawPos) := #[(⟨8⟩, ⟨12⟩), (⟨4⟩, ⟨9⟩), (⟨7⟩, ⟨7⟩),
+    (⟨4⟩, ⟨6⟩), (⟨12⟩, ⟨14⟩), (⟨17⟩, ⟨17⟩), (⟨20⟩, ⟨19⟩)]
+  let index := SourceRangeIndex.ofRanges ranges
+  for i in [:22] do
+    let point := RawPos.ofIdx i
+    let expected := (4 ≤ i && i ≤ 14) || i == 17
+    eqValue s!"overlapping, nested or disjoint diagnostic range at byte {i}" (index.contains point) expected
+  eqValue "empty selection has no visible diagnostic positions" ((SourceRangeIndex.ofRanges #[]).contains 0) false
+
 private def renameSource (base : BaseEnv) (body : String) (mapping : List (String × String)) :
     IO (String × Array String) := do
   let args := Json.mkObj [("content", "import Init\n" ++ body),
@@ -58,6 +116,22 @@ private def renameSource (base : BaseEnv) (body : String) (mapping : List (Strin
   let messages ← IO.ofExcept (result.getObjVal? "tool_messages")
   let errors ← IO.ofExcept (messages.getObjValAs? (Array String) "errors")
   return (source, errors)
+
+def renameOpenSelectors (env : Environment) : IO Unit := do
+  let base : BaseEnv :=
+    { name := "core", headerText := "import Init", imports := #[{ module := `Init }], env }
+  let source := "namespace Outer.Values\ndef old := 7\ndef keep := 11\nend Outer.Values\n" ++
+    "def read : Nat :=\n  open Outer Values in\n" ++
+    "  open _root_.Outer.Values (old /- keep this -/ keep) in by exact old + keep\n" ++
+    "def Outer.aliased : Nat := open Values renaming old -> chosen in by exact chosen\n"
+  let consumer := "example : read = 18 := rfl\nexample : Outer.aliased = 7 := rfl\n"
+  for dest in ["Outer.Values.fresh", "rootName"] do
+    let (rewritten, errors) ← renameSource base source [("Outer.Values.old", dest)]
+    eqValue "rename open selector diagnostics" errors #[]
+    eqValue "open selector trivia" (rewritten.splitOn "/- keep this -/").length 2
+    let checked ← process base {} (rewritten ++ consumer ++ s!"example : {dest} = 7 := rfl\n")
+    if checked.hasErrors then
+      throw <| IO.userError s!"renaming broke an open clause: {rewritten}\n{(← checked.leanMessages).errors}"
 
 def generatedDeclarationRenames (env : Environment) : IO Unit := do
   let base : BaseEnv := { name := "core", headerText := "import Init", imports := #[{ module := `Init }], env }

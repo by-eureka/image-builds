@@ -443,34 +443,20 @@ private structure HaveSite where
 
 private abbrev HaveBodyInfo := ContextInfo × TermInfo × List MetavarContext
 
-private structure LocatedInfo (α : Type) where
-  start : Nat
-  stop : Nat
-  order : Nat
-  info : α
+private structure HaveSnapshots where
+  terms : Array (LocatedInfo HaveBodyInfo)
+  tactics : Array (LocatedInfo (ContextInfo × TacticInfo))
+  references? : Option CopiedReferences
 
-private def indexInfo (infos : Array α) (syntaxOf : α → Syntax) : Array (LocatedInfo α) :=
-  (infos.zipIdx.filterMap fun (info, order) => do
-    let stx := syntaxOf info
-    let start ← stx.getPos?
-    let stop ← stx.getTailPos?
-    return { start := start.idx, stop := stop.idx, order, info }).qsort (fun a b => a.start < b.start)
-
-/-- Retrieve the snapshots contained in a written proof without scanning the entire declaration. -/
-private def infosWithin (infos : Array (LocatedInfo α)) (begin stop : Nat) : Array (LocatedInfo α) := Id.run do
-  let mut low := 0
-  let mut high := infos.size
-  while low < high do
-    let middle := low + (high - low) / 2
-    let some info := infos[middle]? | break
-    if info.start < begin then low := middle + 1 else high := middle
-  let mut contained := #[]
-  for i in [low:infos.size] do
-    let some info := infos[i]? | break
-    if stop < info.start then break
-    if info.stop ≤ stop then contained := contained.push info
-  -- Preserve the order of multiple elaborations of a shared source range.
-  return contained.qsort (fun a b => a.order < b.order)
+private def haveSnapshots (p : Processed) (cmd : CmdInfo) (includeBody : Bool)
+    (cancelTk? : Option IO.CancelToken) : IO HaveSnapshots := do
+  let terms := LocatedInfo.ofSyntax (termInfosWithTacticContexts cmd) fun (_, ti, _) => ti.stx
+  checkCancellation cancelTk?
+  let tactics := LocatedInfo.ofSyntax (tacticInfos cmd) fun (_, ti) => ti.stx
+  checkCancellation cancelTk?
+  let references? := if includeBody then some (CopiedReferences.collect p cmd) else none
+  checkCancellation cancelTk?
+  return { terms, tactics, references? }
 
 /-- Collect local arguments and universe names used while elaborating the copied proof. -/
 private def haveSourceRefs (terms : Array (LocatedInfo HaveBodyInfo))
@@ -517,17 +503,19 @@ private def liftHaves (p : Processed) (la : LiftArgs) (includeBody : Bool) (decl
   let mut tool : Msgs := {}
   let mut lemmaNames : Array (String × Bool) := #[]
   let mut used : Std.HashSet Name := .ofList (decls.toList.map (·.userName))
+  let mut cached : Option (Nat × HaveSnapshots) := none
   for d in chosen do
     checkCancellation cancelTk?
     let some body := d.syn.body? | continue
     let haves := haveNodes body
     if haves.isEmpty then continue
     let scopes := proofScopes src body
-    let terms := indexInfo (termInfosWithTacticContexts d.cmd) fun (_, ti, _) => ti.stx
-    let tactics := indexInfo (tacticInfos d.cmd) fun (_, ti) => ti.stx
+    let snapshots ← match cached.filter (·.1 == d.cmd.index) with
+      | some (_, snapshots) => pure snapshots
+      | none => haveSnapshots p d.cmd includeBody cancelTk?
+    cached := some (d.cmd.index, snapshots)
     let declLevels := declaredUniverses d
     let destination := lemmaNamespace d
-    let references := if includeBody then copiedReferenceEdits p d.cmd destination else #[]
     let mut liftedHaves : Array HaveSite := #[]
     for h in haves do
       checkCancellation cancelTk?
@@ -539,8 +527,8 @@ private def liftHaves (p : Processed) (la : LiftArgs) (includeBody : Bool) (decl
       if d.generated && !unsharedWrittenProofRange decls d body bb.idx be.idx then
         tool := keepGeneratedSite tool d
         continue
-      let bodyTerms := infosWithin terms bb.idx be.idx
-      let bodyTactics := infosWithin tactics bb.idx be.idx
+      let bodyTerms := LocatedInfo.within snapshots.terms bb.idx be.idx
+      let bodyTactics := LocatedInfo.within snapshots.tactics bb.idx be.idx
       let bodies := haveBodyInfos bodyTerms bodyTactics bb.idx be.idx
       if bodies.isEmpty then
         tool := tool.warning s!"could not find the elaborated body of the have at line {(p.inputCtx.fileMap.toPosition (h.getPos?.getD 0)).line}"
@@ -602,8 +590,9 @@ private def liftHaves (p : Processed) (la : LiftArgs) (includeBody : Bool) (decl
       let proof := if includeBody then
         let inside (e : Edit) := h.start ≤ e.start && e.stop ≤ h.stop
         let inner := calls.filter inside
-        let refs := references.filter fun e =>
-          inside e && !inner.any (fun call => e.start < call.stop && call.start < e.stop)
+        let refs := snapshots.references?.map (·.edits h.start h.stop destination) |>.getD #[]
+        let refs := refs.filter fun e =>
+          !inner.any (fun call => e.start < call.stop && call.start < e.stop)
         let edits := (inner ++ refs).map fun e =>
           {e with start := e.start - h.start, stop := e.stop - h.start}
         applyEdits (byteSlice src h.start h.stop) edits
@@ -660,84 +649,103 @@ private partial def reportedGoals (data : MessageData) (fallback : ContextInfo)
   | .compose first second => reportedGoals second fallback (reportedGoals first fallback goals)
   | _ => goals
 
-/-- The sorries and unsolved goals inside a declaration's body. -/
-def collectSites (cmd : CmdInfo) (body : Syntax) (extractSorries extractErrors : Bool)
-    (cancelTk? : Option IO.CancelToken := none) : IO (Array Site) := do
+private structure HoleSnapshots where
+  terms : Array (LocatedInfo HaveBodyInfo) := #[]
+  tactics : Array (LocatedInfo (ContextInfo × TacticInfo)) := #[]
+  diagnostics : Array (LocatedInfo Message) := #[]
+  context? : Option ContextInfo := none
+
+private def holeSnapshots (cmd : CmdInfo) (extractSorries extractErrors : Bool)
+    (cancelTk? : Option IO.CancelToken) : IO HoleSnapshots := do
+  if !extractSorries && !extractErrors then return {}
+  let terms := (termInfosWithTacticContexts cmd).filter fun (_, ti, _) =>
+    (extractSorries && ti.stx.isOfKind ``Parser.Term.sorry) ||
+      (extractErrors && ti.expr.isSyntheticSorry)
+  let terms := LocatedInfo.ofSyntax terms fun (_, ti, _) => ti.stx
   checkCancellation cancelTk?
-  let (some bb, some be) := (body.getPos?, body.getTailPos?) | return #[]
-  let inBody (p : RawPos) : Bool := bb.idx ≤ p.idx && p.idx ≤ be.idx
+  let tactics := tacticInfos cmd
+  let context? := if extractErrors then tactics[0]?.map (·.1) else none
+  let tactics := tactics.filter fun (_, ti) =>
+    (extractSorries && ti.stx.isOfKind ``Parser.Tactic.tacticSorry) ||
+      (extractErrors && ti.stx.isOfKind ``Parser.Term.byTactic)
+  let tactics := LocatedInfo.ofSyntax tactics fun (_, ti) => ti.stx
+  let diagnostics := context?.elim #[] fun context =>
+    LocatedInfo.index cmd.messages fun message => do
+      guard (message.severity == .error && message.data.hasTag (· == `Tactic.unsolvedGoals))
+      let position := context.fileMap.ofPosition
+      let start := position message.pos
+      return (start, (message.endPos.map position).getD start)
+  checkCancellation cancelTk?
+  return { terms, tactics, diagnostics, context? }
+
+private def collectSitesIn (snapshots : HoleSnapshots) (bb be : RawPos)
+    (extractSorries extractErrors : Bool) (cancelTk? : Option IO.CancelToken) : IO (Array Site) := do
+  checkCancellation cancelTk?
   let mut sites : Array Site := #[]
   let mut byPos : Std.HashMap Nat Nat := {}
-  let infos := if extractSorries || extractErrors then termInfosWithTacticContexts cmd else #[]
+  -- A diagnostic or synthetic term may begin inside the body and extend beyond it.
+  let terms := LocatedInfo.within snapshots.terms bb.idx be.idx (containEnd := false)
+  let tactics := LocatedInfo.within snapshots.tactics bb.idx be.idx (containEnd := false)
   if extractSorries then
-    for (ctx, ti) in tacticInfos cmd do
+    for { start, stop, info := (ctx, ti), .. } in tactics do
       checkCancellation cancelTk?
       if !ti.stx.isOfKind ``Parser.Tactic.tacticSorry then continue
-      let (some b, some e) := (ti.stx.getPos?, ti.stx.getTailPos?) | continue
-      if !inBody b then continue
       let ctx := { ctx with mctx := ti.mctxBefore }
       let closed := ti.goalsBefore.toArray.filter (!ti.goalsAfter.contains ·)
       if closed.isEmpty then continue
-      match byPos.get? b.idx with
+      match byPos.get? start with
       | some i =>
         sites := sites.modify i fun s =>
           let newGoals := closed.filter fun g => !s.goals.any (·.2 == g)
           { s with goals := s.goals ++ newGoals.map (fun g => (ctx, g)) }
       | none =>
-        byPos := byPos.insert b.idx sites.size
+        byPos := byPos.insert start sites.size
         sites := sites.push {
-          pos := b, endPos := e, goals := closed.map (fun g => (ctx, g))
+          pos := ⟨start⟩, endPos := ⟨stop⟩, goals := closed.map (fun g => (ctx, g))
           kind := "sorried", isTerm := false }
     let mut seenTerms : Std.HashSet (Nat × Expr) := {}
-    for (ctx, ti, tactics) in infos do
+    for { start, stop, info := (ctx, ti, contexts), .. } in terms do
       checkCancellation cancelTk?
       if !ti.stx.isOfKind ``Parser.Term.sorry then continue
-      let (some b, some e) := (ti.stx.getPos?, ti.stx.getTailPos?) | continue
-      if !inBody b then continue
-      let previous := byPos.get? b.idx
+      let previous := byPos.get? start
       -- A tactic `sorry` can also produce term information at its own position.
       if (previous.bind fun i => sites[i]?).any (fun site => !site.isTerm) then continue
       -- Each elaborated term `sorry` carries its own label, even at the same type.
-      let key := (b.idx, ti.expr)
+      let key := (start, ti.expr)
       if seenTerms.contains key then continue
       let some ty := ti.expectedType? | continue
       let (g, mctx) ← ctx.runMetaM ti.lctx do
-        let g ← mkSiteGoal ty tactics
+        let g ← mkSiteGoal ty contexts
         return (g, ← getMCtx)
       seenTerms := seenTerms.insert key
       let goal := ({ ctx with mctx }, g)
       match previous with
       | some i => sites := sites.modify i fun site => { site with goals := site.goals.push goal }
       | none =>
-        byPos := byPos.insert b.idx sites.size
-        sites := sites.push { pos := b, endPos := e, goals := #[goal], kind := "sorried", isTerm := true }
+        byPos := byPos.insert start sites.size
+        sites := sites.push {
+          pos := ⟨start⟩, endPos := ⟨stop⟩, goals := #[goal], kind := "sorried", isTerm := true }
   if extractErrors then
     -- Tactic blocks that end with goals open.
-    let tactics := tacticInfos cmd
     let mut recorded : Std.HashSet MVarId := {}
-    for (ctx, ti) in tactics do
+    for { start, stop, info := (ctx, ti), .. } in tactics do
       checkCancellation cancelTk?
-      if !(ti.stx.isOfKind ``Parser.Term.byTactic) then continue
-      let (some b, some e) := (ti.stx.getPos?, ti.stx.getTailPos?) | continue
-      if !inBody b || ti.goalsAfter.isEmpty then continue
+      if !ti.stx.isOfKind ``Parser.Term.byTactic || ti.goalsAfter.isEmpty then continue
       let ctx := { ctx with mctx := ti.mctxAfter }
       let goals := ti.goalsAfter.toArray.filter (!recorded.contains ·)
       if goals.isEmpty then continue
       recorded := goals.foldl (·.insert ·) recorded
       sites := sites.push {
-        pos := b, endPos := e, goals := goals.map (fun g => (ctx, g))
+        pos := ⟨start⟩, endPos := ⟨stop⟩, goals := goals.map (fun g => (ctx, g))
         kind := "unsolved", isTerm := false }
     -- Focused branches may report goals and admit them before the enclosing
     -- `by` snapshot is saved. The diagnostic still carries the open goals.
-    if let some (context, _) := tactics[0]? then
+    if let some context := snapshots.context? then
       -- Diagnostic snapshots can contain identifiers newer than the tactic's generator.
       let context := {context with ngen := {namePrefix := `_eureka_reported_goal}}
-      let position := context.fileMap.ofPosition
-      for message in cmd.messages do
+      let diagnostics := LocatedInfo.within snapshots.diagnostics bb.idx be.idx (containEnd := false)
+      for { start, stop, info := message, .. } in diagnostics do
         checkCancellation cancelTk?
-        if message.severity != .error || !message.data.hasTag (· == `Tactic.unsolvedGoals) then continue
-        let b := position message.pos
-        if !inBody b then continue
         let mut goals := #[]
         for (ctx, goal) in reportedGoals message.data context do
           if recorded.contains goal || (ctx.mctx.findDecl? goal).isNone then continue
@@ -745,23 +753,32 @@ def collectSites (cmd : CmdInfo) (body : Syntax) (extractSorries extractErrors :
           goals := goals.push (ctx, goal)
         unless goals.isEmpty do
           sites := sites.push {
-            pos := b, endPos := (message.endPos.map position).getD b, goals
+            pos := ⟨start⟩, endPos := ⟨stop⟩, goals
             kind := "unsolved", isTerm := false }
     -- Terms that failed to elaborate (Lean inserted a synthetic sorry with the expected type).
-    for (ctx, ti, tactics) in infos do
+    for { start, stop, info := (ctx, ti, contexts), .. } in terms do
       checkCancellation cancelTk?
       if !ti.expr.isSyntheticSorry then continue
-      let (some b, some e) := (ti.stx.getPos?, ti.stx.getTailPos?) | continue
-      if !inBody b || byPos.contains b.idx || ti.stx.isOfKind ``Parser.Term.sorry then continue
+      if byPos.contains start || ti.stx.isOfKind ``Parser.Term.sorry then continue
       let some ty := ti.expectedType? | continue
       if ty.hasSorry then continue
       let (g, mctx) ← ctx.runMetaM ti.lctx do
-        let g ← mkSiteGoal ty tactics
+        let g ← mkSiteGoal ty contexts
         return (g, ← getMCtx)
-      byPos := byPos.insert b.idx sites.size
-      sites := sites.push { pos := b, endPos := e, goals := #[({ ctx with mctx }, g)], kind := "unsolved", isTerm := true }
+      byPos := byPos.insert start sites.size
+      sites := sites.push {
+        pos := ⟨start⟩, endPos := ⟨stop⟩, goals := #[({ ctx with mctx }, g)]
+        kind := "unsolved", isTerm := true }
   checkCancellation cancelTk?
   return sites.qsort fun a b => a.pos.idx < b.pos.idx
+
+/-- The sorries and unsolved goals inside a declaration's body. -/
+def collectSites (cmd : CmdInfo) (body : Syntax) (extractSorries extractErrors : Bool)
+    (cancelTk? : Option IO.CancelToken := none) : IO (Array Site) := do
+  checkCancellation cancelTk?
+  let (some bb, some be) := (body.getPos?, body.getTailPos?) | return #[]
+  let snapshots ← holeSnapshots cmd extractSorries extractErrors cancelTk?
+  collectSitesIn snapshots bb be extractSorries extractErrors cancelTk?
 
 private def liftHoles (p : Processed) (la : LiftArgs) (extractSorries extractErrors mergeDuplicates : Bool)
     (decls chosen : Array Decl) (cancelTk? : Option IO.CancelToken) : IO (LiftEdits × Array (String × Bool) × Msgs) := do
@@ -771,11 +788,17 @@ private def liftHoles (p : Processed) (la : LiftArgs) (extractSorries extractErr
   let mut tool : Msgs := {}
   let mut lemmaNames : Array (String × Bool) := #[]
   let mut used : Std.HashSet Name := .ofList (decls.toList.map (·.userName))
+  let mut cached : Option (Nat × HoleSnapshots) := none
   for d in chosen do
     checkCancellation cancelTk?
     let some body := d.syn.body? | continue
+    let (some bb, some be) := (body.getPos?, body.getTailPos?) | continue
+    let snapshots ← match cached.filter (·.1 == d.cmd.index) with
+      | some (_, snapshots) => pure snapshots
+      | none => holeSnapshots d.cmd extractSorries extractErrors cancelTk?
+    cached := some (d.cmd.index, snapshots)
     let scopes := proofScopes src body
-    let sites ← collectSites d.cmd body extractSorries extractErrors cancelTk?
+    let sites ← collectSitesIn snapshots bb be extractSorries extractErrors cancelTk?
     let mut texts : Array String := #[]
     let mut edits : Array Edit := #[]
     let keyword := lemmaKeyword d.cmd.envBefore

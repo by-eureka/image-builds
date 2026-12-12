@@ -54,7 +54,7 @@ def extraction (env : Environment) : IO Unit := do
     let d ← IO.ofExcept (docs.getObjVal? "A.pair")
     unless (← IO.ofExcept (d.getObjValAs? String "content")).isEmpty do
       throw <| IO.userError s!"unexpected source for {(Json.mkObj options).compress}"
-  for (src, expected) in [("", #[0]), ("α\n", #[2]), ("a\r\nβ", #[1, 5])] do
+  for (src, expected) in [("", #[0]), ("α\n", #[2, 3]), ("a\r\nβ", #[1, 5])] do
     unless lineEnds src == expected do throw <| IO.userError s!"incorrect UTF-8 line ends for {src}"
   let states ← extractResult base extractProofStates source
   let rows ← IO.ofExcept (states.getObjValAs? (Array Json) "proof_states")
@@ -110,6 +110,7 @@ def extractionNumeralTypes (base : BaseEnv) : IO Unit := do
 
 def extractionLocalOpens (base : BaseEnv) : IO Unit := do
   let source := "import Init\ndef Library.seed := 7\ndef Library.Nested.entry := 8\n" ++
+    "def Library.member := 11\n" ++
     "def Library.Library.unrelated := 9\ndef unused := 10\n" ++
     "open Library in theorem simple : True := trivial\n" ++
     "open Library in open Nested in theorem nested : True := trivial\n" ++
@@ -121,9 +122,9 @@ def extractionLocalOpens (base : BaseEnv) : IO Unit := do
     "theorem tacticOpen : True := by\n  open Library Nested in trivial\n" ++
     "open Library in theorem proofScoped : True := open scoped Nested in by trivial\n" ++
     "theorem Library.qualified : True := open Nested in by trivial\n" ++
-    "theorem proofExplicit : True := open Library (seed) in by trivial\n" ++
-    "theorem proofRenaming : True := open Library renaming seed → renamed in by trivial\n" ++
-    "theorem proofHiding : True := open Library hiding seed in by trivial\n" ++
+    "theorem proofExplicit : True := open Library (member) in by trivial\n" ++
+    "theorem proofRenaming : True := open Library renaming member → renamed in by trivial\n" ++
+    "theorem proofHiding : True := open Library hiding member in by trivial\n" ++
     "theorem outside : True := trivial\n"
   for tool in [extractDecls, extractTheorems] do
     let result ← extractResult base tool source
@@ -139,11 +140,29 @@ def extractionLocalOpens (base : BaseEnv) : IO Unit := do
       let content ← IO.ofExcept (doc.getObjValAs? String "content")
       let replay ← process base {} content
       let env := replay.state.env
+      let needsMember := ["proofExplicit", "proofRenaming", "proofHiding"].contains name
       unless !replay.hasErrors && env.contains name.toName &&
           env.contains `Library.seed == needsLibrary &&
+          env.contains `Library.member == needsMember &&
           env.contains `Library.Nested.entry == needsNested && !env.contains `Library.Library.unrelated &&
           !env.contains `unused do
         throw <| IO.userError s!"the extracted source for {name} lost its scope: {content}"
+
+def extractionPrivateOpenItem (base : BaseEnv) : IO Unit := do
+  let source := "import Init\nnamespace Library\nprivate def hidden := 7\n" ++
+    "def unrelated := 9\nend Library\n" ++
+    "theorem kept : True := open Library hiding hidden in by trivial\n"
+  let result ← extractResult base extractTheorems source
+  let message ← IO.ofExcept (result.getObjValAs? Msgs "lean_messages")
+  let documents ← IO.ofExcept (result.getObjVal? "documents")
+  let kept ← IO.ofExcept (documents.getObjVal? "kept")
+  let replay ← IO.ofExcept (kept.getObjValAs? String "content")
+  unless message.errors.isEmpty && (replay.splitOn "private def hidden").length == 2 &&
+      (replay.splitOn "def unrelated").length == 1 do
+    throw <| IO.userError s!"the private open item was lost: {result}"
+  let compiled ← process base {} (replay ++ "\nexample : True := kept\n")
+  unless !compiled.hasErrors && compiled.state.env.contains `kept do
+    throw <| IO.userError s!"the extracted source with a private open item failed: {replay}"
 
 private def compoundMacroScopes (base : BaseEnv) : IO Unit := do
   let setup := "import Init\nopen Lean\nmacro \"leave \" n:ident : command => `(command| end $n)\n" ++
@@ -219,6 +238,265 @@ def extractionMacroScopes (base : BaseEnv) : IO Unit := do
           (content.splitOn "\nleave Trial.Inner\n").length == (if keepClose then 2 else 1) &&
           (content.splitOn "\nactivateNumbers\n").length == (if keepOpen then 2 else 1) do
         throw <| IO.userError s!"the extracted source for {name} lost its macro scope: {content}"
+
+def extractionCommandScopedNotation (base : BaseEnv) : IO Unit := do
+  let base ← loadStrictHeaders base {} #["import Lean\n"]
+  let config : ProcessConfig := { ignoreImports := false }
+  let setup := "import Lean\nopen Lean Elab Command\n" ++
+    "notation (priority := low) \"SCORE\" => (2 : Nat)\n" ++
+    "namespace Bonus\nscoped notation (priority := high) \"SCORE\" => (7 : Nat)\nend Bonus\n" ++
+    "elab \"temporaryBonus\" : command => withoutModifyingEnv (Lean.activateScoped `Bonus)\n"
+  let body := "temporaryBonus\nopen scoped Bonus in def localOnly : Nat := SCORE\n" ++
+    "theorem ambient : SCORE = SCORE := rfl\ndef unrelated : Nat := 9\n" ++
+    "activateBonus\nactivateBonus\ntheorem extracted : SCORE = SCORE := rfl\n"
+  let consumer := "\nexample : (7 : Nat) = 7 := extracted\n"
+  for activation in ["Lean.activateScoped `Bonus", "do elabCommand (← `(command| open scoped Bonus))"] do
+    let source := setup ++ s!"elab \"activateBonus\" : command => {activation}\n" ++ body
+    let original ← process base config (source ++ "\nexample : (2 : Nat) = 2 := ambient\n" ++ consumer)
+    unless !original.hasErrors do
+      throw <| IO.userError s!"invalid scoped notation fixture: {(← original.leanMessages).errors}"
+    for tool in [extractDecls, extractTheorems] do
+      let result ← extractResult base tool source [("ignore_imports", toJson false)]
+      let docs ← IO.ofExcept (result.getObjVal? "documents")
+      let doc ← IO.ofExcept (docs.getObjVal? "extracted")
+      let content ← IO.ofExcept (doc.getObjValAs? String "content")
+      let replay ← process base config (content ++ consumer)
+      let lines := content.splitOn "\n"
+      unless !replay.hasErrors && (lines.filter (· == "activateBonus")).length == 1 &&
+          !lines.contains "temporaryBonus" && !replay.state.env.contains `localOnly &&
+          !replay.state.env.contains `ambient && !replay.state.env.contains `unrelated do
+        throw <| IO.userError s!"extracted source changed the active notation: {content}"
+
+def extractionCommandAttributes (base : BaseEnv) : IO Unit := do
+  let source := r#"import Lean
+def key : Bool := true
+theorem key_true : key = true := rfl
+def spare : Nat := 12
+attribute [local simp] key_true in
+theorem temporary : key = true := by simp
+elab "enableRule" : command => do
+  Lean.Elab.Command.elabCommand (← `(command| attribute [simp] key_true))
+elab "noChange" : command => pure ()
+noChange
+set_option pp.universes true in
+enableRule
+theorem picked : key = true := by simp
+elab "disableRule" : command => do
+  Lean.Elab.Command.elabCommand (← `(command| attribute [-simp] key_true))
+disableRule
+theorem afterRemoval : True := by
+  fail_if_success have : key = true := by simp
+  trivial
+"#
+  let base ← loadStrictHeaders base {} #["import Lean\n"]
+  let cfg : ProcessConfig := { ignoreImports := false }
+  let original ← process base cfg source
+  if original.hasErrors then
+    throw <| IO.userError s!"attribute fixture did not elaborate: {(← original.leanMessages).errors}"
+  for tool in [extractDecls, extractTheorems] do
+    let result ← extractResult base tool source [("ignore_imports", toJson false)]
+    let docs ← IO.ofExcept (result.getObjVal? "documents")
+    for (name, keepsRemoval, reader) in [
+        ("picked", false, "example : key = true := picked"),
+        ("afterRemoval", true, "example : True := afterRemoval")] do
+      let doc ← IO.ofExcept (docs.getObjVal? name)
+      let content ← IO.ofExcept (doc.getObjValAs? String "content")
+      let replay ← process base cfg (content ++ "\n" ++ reader ++ "\n")
+      let lines := content.splitOn "\n"
+      unless !replay.hasErrors && replay.state.env.contains `key_true &&
+          lines.contains "enableRule" && lines.contains "disableRule" == keepsRemoval &&
+          !lines.contains "noChange" && !replay.state.env.contains `temporary &&
+          !replay.state.env.contains `spare do
+        throw <| IO.userError s!"extracted source lost an attribute change: {content}"
+
+def extractionCommandExports (base : BaseEnv) : IO Unit := do
+  let source := r#"import Lean
+namespace Source
+def payload : Nat := 7
+def spare : Nat := 18
+end Source
+elab "expose" : command => do
+  let name := Lean.mkIdent `payload
+  Lean.Elab.Command.elabCommand (← `(command| export Source ($name)))
+expose
+theorem picked : True := trivial
+"#
+  let consumer := "\nexample : True := picked\nexample : payload = 7 := rfl\n"
+  let base ← loadStrictHeaders base {} #["import Lean\n"]
+  let cfg : ProcessConfig := { ignoreImports := false }
+  let original ← process base cfg (source ++ consumer)
+  if original.hasErrors then
+    throw <| IO.userError s!"export fixture did not elaborate: {(← original.leanMessages).errors}"
+  for tool in [extractDecls, extractTheorems] do
+    let result ← extractResult base tool source [("ignore_imports", toJson false)]
+    let doc ← IO.ofExcept ((result.getObjVal? "documents").bind (·.getObjVal? "picked"))
+    let content ← IO.ofExcept (doc.getObjValAs? String "content")
+    let replay ← process base cfg (content ++ consumer)
+    unless !replay.hasErrors && replay.state.env.contains `Source.payload &&
+        !replay.state.env.contains `Source.spare && (content.splitOn "\n").contains "expose" do
+      throw <| IO.userError s!"extracted source lost an exported alias: {content}"
+
+def extractionDirectAliases (base : BaseEnv) : IO Unit := do
+  let source := r#"import Lean
+open Lean
+def Source.number : Nat := 7
+def Source.flag : Bool := true
+def unused : Nat := 18
+elab "previewAlias" : command =>
+  withoutModifyingEnv (modifyEnv fun env => Lean.addAlias env `aliasValue `unused)
+elab "numberAlias" : command =>
+  modifyEnv fun env => Lean.addAlias env `aliasValue `Source.number
+elab "flagAlias" : command =>
+  modifyEnv fun env => Lean.addAlias env `aliasValue `Source.flag
+previewAlias
+numberAlias
+numberAlias
+flagAlias
+theorem picked : True := trivial
+"#
+  let consumer := "\nexample : True := picked\n" ++
+    "example : (aliasValue : Nat) = 7 := rfl\nexample : (aliasValue : Bool) = true := rfl\n"
+  let base ← loadStrictHeaders base {} #["import Lean\n"]
+  let cfg : ProcessConfig := { ignoreImports := false }
+  let original ← process base cfg (source ++ consumer)
+  if original.hasErrors then
+    throw <| IO.userError s!"direct alias fixture did not elaborate: {(← original.leanMessages).errors}"
+  for tool in [extractDecls, extractTheorems] do
+    let result ← extractResult base tool source [("ignore_imports", toJson false)]
+    let doc ← IO.ofExcept ((result.getObjVal? "documents").bind (·.getObjVal? "picked"))
+    let content ← IO.ofExcept (doc.getObjValAs? String "content")
+    let replay ← process base cfg (content ++ consumer)
+    let lines := content.splitOn "\n"
+    unless !replay.hasErrors && lines.count "numberAlias" == 1 && lines.count "flagAlias" == 1 &&
+        !lines.contains "previewAlias" && !replay.state.env.contains `unused do
+      throw <| IO.userError s!"extracted source lost direct aliases: {content}"
+
+def extractionDirectSimpRules (base : BaseEnv) : IO Unit := do
+  let setup := r#"import Lean
+open Lean Elab Command Meta
+def key : Bool := true
+theorem key_true : key = true := rfl
+def unused : Bool := false
+theorem unused_false : unused = false := rfl
+elab "previewRule" : command =>
+  withoutModifyingEnv <| liftTermElabM do
+    addSimpTheorem simpExtension `unused_false true false .global 1000
+previewRule
+"#
+  let proof := "theorem picked : key = true := by simp\n"
+  let remove := r#"elab "disableRule" : command =>
+  liftCoreM <| Attribute.erase `key_true `simp
+disableRule
+theorem afterRemoval : True := by
+  fail_if_success have : key = true := by simp
+  trivial
+"#
+  let base ← loadStrictHeaders base {} #["import Lean\n"]
+  let cfg : ProcessConfig := { ignoreImports := false }
+  for (mode, scopeBefore, scopeAfter) in [
+      ("global", "enableRule\n", ""),
+      ("local", "section\nenableRule\n", "end\n"),
+      ("scoped", "namespace Rules\nenableRule\nend Rules\nopen scoped Rules\n", ""),
+      ("unfold", "enableRule\n", "")] do
+    let action := if mode == "unfold" then "simpExtension.add (.toUnfold `key) .global"
+      else "addSimpTheorem simpExtension `key_true true false ." ++ mode ++ " 1000"
+    let registration := "elab \"enableRule\" : command =>\n  liftTermElabM do " ++ action ++ "\n"
+    let source := setup ++ registration ++ scopeBefore ++ proof ++ scopeAfter ++
+      (if mode == "global" then remove else "")
+    let original ← process base cfg source
+    if original.hasErrors then
+      throw <| IO.userError s!"{mode} simp fixture did not elaborate: {(← original.leanMessages).errors}"
+    for tool in [extractDecls, extractTheorems] do
+      let result ← extractResult base tool source [("ignore_imports", toJson false)]
+      let docs ← IO.ofExcept (result.getObjVal? "documents")
+      let checks := if mode == "global" then
+        [("picked", "example : key = true := picked"), ("afterRemoval", "example : True := afterRemoval")]
+        else [("picked", "example : key = true := picked")]
+      for (name, consumer) in checks do
+        let doc ← IO.ofExcept (docs.getObjVal? name)
+        let content ← IO.ofExcept (doc.getObjValAs? String "content")
+        let scopeCheck := if mode == "local" then
+          "example : True := by\n  fail_if_success have : key = true := by simp\n  trivial\n"
+          else ""
+        let replay ← process base cfg (content ++ "\n" ++ consumer ++ "\n" ++ scopeCheck)
+        let lines := content.splitOn "\n"
+        unless !replay.hasErrors && lines.contains "enableRule" &&
+            lines.contains "disableRule" == (name == "afterRemoval") &&
+            !lines.contains "previewRule" && !replay.state.env.contains `unused_false do
+          throw <| IO.userError s!"{mode} extraction lost a simp registration: {content}"
+
+def extractionLocalSimpOverrides (base : BaseEnv) : IO Unit := do
+  let base ← loadStrictHeaders base {} #["import Lean\n"]
+  let cfg : ProcessConfig := { ignoreImports := false }
+  let setup := r#"import Lean
+open Lean Elab Command Meta
+def key : Nat := 0
+def chosen : Nat := 0
+def fallback : Nat := 0
+inductive P (n : Nat) : Prop where
+  | intro : P n
+theorem accept (n : Nat) : P n := P.intro
+@[simp 1000] theorem key_chosen : key = chosen := rfl
+@[simp 2000] theorem key_fallback : key = fallback := rfl
+"#
+  let proof := r#"section
+promoteRule
+theorem picked : P key := by
+  simp
+  guard_target = P chosen
+  exact accept _
+end
+"#
+  let consumer := r#"
+example : P key := picked
+example : P key := by
+  simp
+  guard_target = P fallback
+  exact accept _
+"#
+  for (phase, prio) in [("false", "1000"), ("true", "3000")] do
+    let source := setup ++ "elab \"promoteRule\" : command =>\n" ++
+      "  liftTermElabM do addSimpTheorem simpExtension `key_chosen " ++ phase ++
+      " false .local " ++ prio ++ "\n" ++ proof
+    let original ← process base cfg (source ++ consumer)
+    if original.hasErrors then
+      throw <| IO.userError s!"local simp override fixture did not elaborate: {(← original.leanMessages).errors}"
+    for tool in [extractDecls, extractTheorems] do
+      let result ← extractResult base tool source [("ignore_imports", toJson false)]
+      let doc ← IO.ofExcept ((result.getObjVal? "documents").bind (·.getObjVal? "picked"))
+      let content ← IO.ofExcept (doc.getObjValAs? String "content")
+      let replay ← process base cfg (content ++ consumer)
+      if replay.hasErrors then
+        throw <| IO.userError s!"extracted source lost a local simp override: {(← replay.leanMessages).errors}"
+
+def extractionNamedSimpSet (base : BaseEnv) : IO Unit := do
+  let source := r#"import Lean
+open Lean Elab Command Meta
+def key : Bool := true
+def unrelated : Nat := 10
+theorem key_true : key = true := rfl
+elab "enableRule" : command =>
+  liftTermElabM do
+    let some rules ← getSimpExtension? `seval | throwError "missing simp set"
+    addSimpTheorem rules `key_true true false .global 1000
+enableRule
+theorem picked : key = true := by
+  fail_if_success simp
+  simp only [seval]
+"#
+  let base ← loadStrictHeaders base {} #[source]
+  let cfg : ProcessConfig := { ignoreImports := false }
+  let original ← process base cfg source
+  if original.hasErrors then
+    throw <| IO.userError s!"named simp set fixture did not elaborate: {(← original.leanMessages).errors}"
+  for tool in [extractDecls, extractTheorems] do
+    let result ← extractResult base tool source [("ignore_imports", toJson false)]
+    let doc ← IO.ofExcept ((result.getObjVal? "documents").bind (·.getObjVal? "picked"))
+    let content ← IO.ofExcept (doc.getObjValAs? String "content")
+    let replay ← process base cfg (content ++ "\nexample : key = true := picked\n")
+    unless !replay.hasErrors && (content.splitOn "\n").contains "enableRule" &&
+        !replay.state.env.contains `unrelated do
+      throw <| IO.userError s!"extracted source lost a named simp registration: {content}"
 
 def extractionGeneratedDeclarations (base : BaseEnv) : IO Unit := do
   let source := r#"import Init
@@ -538,10 +816,126 @@ def proofStatesAtLineEnds (base : BaseEnv) : IO Unit := do
       unless messages.errors.isEmpty && !truncated && actual == expected do
         throw <| IO.userError s!"wrong proof states at line ends: {result}"
 
+def proofStatesAtEndOfFile (base : BaseEnv) : IO Unit := do
+  let body := "import Init\ntheorem pending (n : Nat) : n = n := by\n" ++
+    "  have h : True := by\n    trivial"
+  let cases := [
+    (body, 4, "no goals"),
+    (body ++ "\n", 5, "n : Nat\nh : True\n⊢ n = n"),
+    (body ++ "\n  rfl", 5, "no goals"),
+    (body ++ "\n  rfl\n", 6, "no goals")]
+  for (source, last, goal) in cases do
+    for ending in ["\n", "\r\n"] do
+      let result ← extractResult base extractProofStates (source.replace "\n" ending)
+      let content ← IO.ofExcept (result.getObjValAs? String "content")
+      let rows ← IO.ofExcept (result.getObjValAs? (Array Json) "proof_states")
+      let expected := Json.mkObj [("line", toJson last), ("proof_state", toJson goal)]
+      unless content == source && rows.back? == some expected do
+        throw <| IO.userError s!"returned source or goal differs at line {last}: {result}"
+
+def proofStateLookupMatchesEditor (base : BaseEnv) : IO Unit := do
+  let source := r#"import Init
+macro "hold" : tactic => `(tactic| skip)
+theorem mixed (n : Nat) : n = n ∧ True := by
+  have localProof : True := by
+    exact (by trivial)
+    -- α follows the completed nested proof
+  /- Additional notes before the enclosing tactic
+     can still carry the enclosing goal. -/
+  constructor
+  all_goals
+    hold
+    first | rfl | exact localProof
+  -- α follows the completed proof
+
+theorem nested : True ∧ True := by
+  constructor
+  · skip
+    trivial
+  · (try skip; trivial)
+/- final comment for this command
+   with a second line -/
+def value := 3
+theorem hangingBy : True := by
+  have unfinished : True := by
+"# ++ "    \n" ++ r#"  exact unfinished
+
+theorem hangingInBranch : True ∧ True := by
+  constructor
+  · have unfinished : True := by
+"# ++ "      \n" ++ r#"    exact unfinished
+  · trivial
+
+theorem incomplete : True := by
+"#
+  for ending in ["\n", "\r\n"] do
+    let source := source.replace "\n" ending
+    let result ← extractResult base extractProofStates source
+    let processed ← process base { captureTacticSnapshots := true } source
+    let fm := processed.inputCtx.fileMap
+    let ends := lineEnds processed.content
+    let mut expected := #[]
+    for i in [:ends.size] do
+      let hover := RawPos.ofIdx ends[i]!
+      let some cmd := processed.cmds.toList.reverse.find? (·.startPos.idx ≤ hover.idx) | continue
+      let stop := cmd.stx.getTrailingTailPos?.getD cmd.endPos
+      if hover > stop then continue
+      let found := cmd.trees.toList.flatMap fun tree => tree.goalsAt? fm hover
+      if found.isEmpty then continue
+      let states ← found.filterMapM fun row => do
+        let goals := if row.useAfter then row.tacticInfo.goalsAfter else row.tacticInfo.goalsBefore
+        if goals.isEmpty then return none
+        let mctx := if row.useAfter then row.tacticInfo.mctxAfter else row.tacticInfo.mctxBefore
+        some <$> ppGoals { row.ctxInfo with mctx } goals
+      let text := if states.isEmpty then "no goals" else "\n".intercalate states
+      expected := expected.push (Json.mkObj [("line", toJson (i + 1)), ("proof_state", toJson text)])
+    let actual ← IO.ofExcept (result.getObjValAs? (Array Json) "proof_states")
+    unless !actual.isEmpty && actual == expected do
+      throw <| IO.userError s!"proof states differ from the editor lookup: {actual}"
+
+def proofStateSnapshotDiagnostics (base : BaseEnv) : IO Unit := do
+  for async in [false, true] do
+    let source := s!"import Init\nset_option Elab.async {async}\n" ++
+      "theorem unfinished : False := by\n  have h : True := by\n    trivial\n  skip\n" ++
+      "theorem admitted : True := by sorry\n#check admitted\n"
+    let expected ← (← process base {} source).leanMessages
+    let result ← extractResult base extractProofStates source
+    let actual ← IO.ofExcept (result.getObjValAs? Msgs "lean_messages")
+    unless expected.errors.size == 1 && expected.warnings.size == 1 && expected.infos.size == 1 &&
+        actual.errors == expected.errors && actual.warnings == expected.warnings && actual.infos == expected.infos do
+      throw <| IO.userError s!"proof state snapshots changed Lean diagnostics (Elab.async={async}): {result}"
+
+def proofStatesReuseRendering (base : BaseEnv) : IO Unit := IO.FS.withTempDir fun dir => do
+  let rendered := dir / "rendered"
+  let path := (toJson rendered.toString).compress
+  let notes := String.join (List.replicate 12 "    -- The current goal is still pending.\n")
+  let blanks := String.join (List.replicate 12 "\n")
+  let source := "import Lean\nopen Lean PrettyPrinter.Delaborator\n" ++
+    "def RenderTarget (_ : Nat) : Prop := True\n" ++
+    "@[delab app.RenderTarget] def countRenders : Delab := do\n" ++
+    "  let some n := ← Meta.getNatValue? (← SubExpr.getExpr).appArg! | failure\n" ++
+    s!"  IO.FS.withFile {path} .append fun handle => handle.putStrLn (toString n)\n" ++
+    "  let name := mkIdent `RenderTarget\n  let index := Syntax.mkNumLit (toString n)\n" ++
+    "  `($name:ident $index:num)\n" ++
+    "theorem review : RenderTarget 0 := by\n  all_goals\n" ++ notes ++
+    "    change RenderTarget 1\n" ++ blanks ++ "  exact True.intro\n" ++
+    "theorem second : RenderTarget 2 := by\n  skip\n" ++ notes ++ "  exact True.intro\n"
+  let base ← loadStrictHeaders base {} #[source]
+  let result ← extractResult base extractProofStates source [("ignore_imports", toJson false)]
+  let messages ← IO.ofExcept (result.getObjValAs? Msgs "lean_messages")
+  let rows ← IO.ofExcept (result.getObjValAs? (Array Json) "proof_states")
+  let expected := List.replicate 14 "⊢ RenderTarget 0" ++ List.replicate 13 "⊢ RenderTarget 1" ++
+    ["no goals"] ++ List.replicate 14 "⊢ RenderTarget 2" ++ ["no goals", "no goals"]
+  let expected := expected.zipIdx.toArray.map fun (text, index) =>
+    Json.mkObj [("line", toJson (index + 10)), ("proof_state", toJson text)]
+  let calls := (← IO.FS.readFile rendered).splitOn "\n" |>.filter (!·.isEmpty)
+  unless messages.errors.isEmpty && rows == expected && calls == ["0", "0", "1", "1", "2", "2"] do
+    throw <| IO.userError s!"rendered the wrong snapshots or repeated a render: {calls}\n{result}"
+
 def proofStateOutputLimit (base : BaseEnv) : IO Unit := do
   let literal := String.join (List.replicate 2000 "xxxxxxxxxx")
-  let skips := String.join (List.replicate 280 "  skip\n")
-  let source := s!"import Init\ntheorem bounded : \"{literal}\" = \"{literal}\" := by\n{skips}  rfl\n"
+  let notes := String.join (List.replicate 280 "  -- The goal is still pending.\n")
+  let source := s!"import Init\ntheorem bounded : \"{literal}\" = \"{literal}\" := by\n  skip\n{notes}  rfl\n"
   let result ← extractResult base extractProofStates source
   let messages ← IO.ofExcept (result.getObjValAs? Msgs "lean_messages")
   let tool ← IO.ofExcept (result.getObjValAs? Msgs "tool_messages")

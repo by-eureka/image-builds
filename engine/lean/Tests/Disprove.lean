@@ -177,6 +177,52 @@ def disproofAttempts (env : Environment) : IO Unit := do
       !messages.errors.isEmpty && report == "Disprove: Plausible reported a counterexample.\n\n" ++ witnessReport do
     throw <| IO.userError s!"disproof lost the witness or reported an invalid statement: {witness}"
 
+def disproofAuditsCheckedStatement (env : Environment) : IO Unit := do
+  let base : BaseEnv :=
+    { name := "core", headerText := "import Init", imports := #[{ module := `Init }], env }
+  let source := "import Init\naxiom premise : Nat\ndef unfinished : Nat := sorry\n" ++
+    "noncomputable def honest : Nat := Classical.choice ⟨0⟩\n" ++
+    "abbrev impossible (_ : Nat) : Prop := False\n" ++
+    "theorem conditional : impossible premise := sorry\n" ++
+    "theorem incomplete : impossible unfinished := sorry\n" ++
+    "theorem independent : impossible honest := sorry\n"
+  let p ← process base {} source
+  unless !p.hasErrors do throw <| IO.userError "the statement fixture did not elaborate"
+  for (name, expected) in [
+      (`conditional, some "proof depends on nonstandard axiom 'premise'"),
+      (`incomplete, some "proof is incomplete"),
+      (`independent, none)] do
+    let some info := p.state.env.find? name | throw <| IO.userError s!"missing theorem {name}"
+    let actual ← runTacticOn p (mkNot info.type) "exact @id False"
+    match actual, expected with
+    | .proved, none => pure ()
+    | .failed message, some reason =>
+      unless message == reason do throw <| IO.userError s!"wrong audit result for {name}: {message}"
+    | .proved, some _ => throw <| IO.userError s!"disproof overlooked an assumption in {name}"
+    | .failed message, none => throw <| IO.userError s!"disproof rejected {name}: {message}"
+
+def disproofSharesDependencyAudit (env : Environment) : IO Unit := do
+  let base : BaseEnv :=
+    { name := "core", headerText := "import Init", imports := #[{ module := `Init }], env }
+  let measure (count : Nat) : IO Nat := do
+    let definitions := (List.range (count - 1)).map fun i => s!"def stage{i+1} : Nat := stage{i}\n"
+    let p ← process base {} ("import Init\ndef stage0 : Nat := 0\n" ++ String.join definitions)
+    unless !p.hasErrors do throw <| IO.userError "the shared dependency chain did not elaborate"
+    let names := (List.range count).map fun i => s!"stage{i}"
+    let tactic := "exact fun h => let items : List Nat := [" ++ ",".intercalate names ++
+      "]; if items.isEmpty then h else h"
+    let before ← IO.getNumHeartbeats
+    let outcome ← runTacticOn p (mkNot (mkConst ``False)) tactic
+    let cost := (← IO.getNumHeartbeats) - before
+    let .proved := outcome
+      | throw <| IO.userError s!"could not check the proof with {count} shared dependencies"
+    return cost
+  let small ← measure 128
+  let large ← measure 512
+  -- A fourfold larger chain should stay well below a separate walk for each reference.
+  unless large < 7 * small do
+    throw <| IO.userError s!"shared dependency audit allocations grew from {small} to {large}"
+
 def disproofTacticDiagnostics (env : Environment) : IO Unit := do
   let base : BaseEnv :=
     { name := "core", headerText := "import Init", imports := #[{ module := `Init }], env }
@@ -308,6 +354,34 @@ def disproofDeclarationScope (env : Environment) : IO Unit := do
     unless lean.errors.isEmpty && proved == expected do
       throw <| IO.userError s!"disproof with {tactic} returned {result}"
 
+def disproofLargeMutualScopes (env : Environment) : IO Unit := do
+  let base : BaseEnv :=
+    { name := "core", headerText := "import Init", imports := #[{ module := `Init }], env }
+  let header := r#"import Init
+namespace Evidence
+scoped syntax "refute_local" : tactic
+macro_rules | `(tactic| refute_local) => `(tactic| exact id)
+end Evidence
+"#
+  let targets (stem : String) := (List.range 128).toArray.map fun n => s!"{stem}{n}"
+  let block (names : Array String) := "mutual\n" ++
+    "\n".intercalate (names.toList.map fun name => s!"  theorem {name} : False := sorry") ++ "\nend\n"
+  let localNames := targets "localClaim"
+  let ambientNames := targets "ambientClaim"
+  let source := header ++ "open scoped Evidence in\n" ++ block localNames ++ block ambientNames
+  let args := Json.mkObj [("content", toJson source),
+    ("terminal_tactics", toJson #["refute_local"])]
+  let .ok result ← (disprove base args none).run
+    | throw <| IO.userError "disproof failed for the mutual blocks"
+  let messages ← IO.ofExcept (result.getObjValAs? Msgs "lean_messages")
+  let disproved ← IO.ofExcept (result.getObjValAs? (Array String) "disproved_theorems")
+  let outcomes ← IO.ofExcept (result.getObjVal? "disproof_outcomes")
+  let fields (names : Array String) (verdict : String) :=
+    names.toList.map fun name => (name, toJson verdict)
+  unless messages.errors.isEmpty && disproved == localNames &&
+      outcomes == Json.mkObj (fields localNames "negation_proved" ++ fields ambientNames "inconclusive") do
+    throw <| IO.userError s!"mutual disproofs lost a declaration scope: {result}"
+
 def disproofProofOnlyUniverses (env : Environment) : IO Unit := do
   let base : BaseEnv :=
     { name := "core", headerText := "import Init", imports := #[{ module := `Init }], env }
@@ -324,6 +398,107 @@ def disproofProofOnlyUniverses (env : Environment) : IO Unit := do
     let proved ← IO.ofExcept (result.getObjValAs? (Array String) "disproved_theorems")
     unless lean.errors.isEmpty && proved == expected do
       throw <| IO.userError s!"unexpected disproofs with universe {level}: {result}"
+
+def disproofCommandLocalUniverses (env : Environment) : IO Unit := do
+  let base : BaseEnv :=
+    { name := "core", headerText := "import Init", imports := #[{ module := `Init }], env }
+  let source := r#"import Init
+open Lean
+macro "claims " level:ident first:ident second:ident : command => do
+  let scopedClaim ← `(command| universe $level in theorem $first : False := sorry)
+  let sibling ← `(command| theorem $second : False := sorry)
+  return ⟨mkNullNode #[scopedClaim, sibling]⟩
+macro "localLevel " level:ident : command => `(command| universe $level)
+universe u in
+set_option pp.universes true in
+universe v w in
+mutual
+  theorem insideA : False := sorry
+  theorem insideB : False := sorry
+end
+claims u generated sibling
+localLevel u in
+theorem fromMacro : False := sorry
+theorem outside : False := sorry
+"#
+  for (level, names, expected) in [
+      ("u", #[], #["insideA", "insideB", "generated", "fromMacro"]),
+      ("(max u v w)", #[], #["insideA", "insideB"]),
+      ("(max u v w)", #["insideB"], #["insideB"]),
+      ("u", #["generated"], #["generated"]),
+      ("u", #["sibling"], #[])] do
+    let tactic := s!"exact (by let T := Type {level}; exact id)"
+    let selection := if names.isEmpty then [] else [("names", toJson names)]
+    let args := Json.mkObj (selection ++ [("content", toJson source), ("terminal_tactics", toJson #[tactic])])
+    let .ok result ← (disprove base args none).run
+      | throw <| IO.userError "disproof with a command-local universe failed"
+    let messages ← IO.ofExcept (result.getObjValAs? Msgs "lean_messages")
+    let proved ← IO.ofExcept (result.getObjValAs? (Array String) "disproved_theorems")
+    unless messages.errors.isEmpty && proved == expected do
+      throw <| IO.userError s!"unexpected disproofs with universe {level}: {result}"
+
+def disproofMacroUniverseScopes (env : Environment) : IO Unit := do
+  let base : BaseEnv :=
+    { name := "core", headerText := "import Init", imports := #[{ module := `Init }], env }
+  let source := r#"import Init
+open Lean
+macro "pairUniverses " u:ident v:ident : command => do
+  let first ← `(command| universe $u)
+  let second ← `(command| universe $v)
+  return ⟨mkNullNode #[first, second]⟩
+macro "scopedClaim " u:ident a:ident b:ident : command => do
+  let start ← `(command| section)
+  let levels ← `(command| universe $u)
+  let inside ← `(command| theorem $a : False := sorry)
+  let close ← `(command| end)
+  let outside ← `(command| theorem $b : False := sorry)
+  return ⟨mkNullNode #[start, levels, inside, close, outside]⟩
+macro "closeAndClaim " name:ident a:ident b:ident : command => do
+  let inside ← `(command| theorem $a : False := sorry)
+  let close ← `(command| end $name)
+  let outside ← `(command| theorem $b : False := sorry)
+  return ⟨mkNullNode #[inside, close, outside]⟩
+pairUniverses u v in
+theorem wrapped : False := sorry
+scopedClaim u generated sibling
+section Outer
+universe w
+closeAndClaim Outer beforeClose afterClose
+theorem outside : False := sorry
+"#
+  for (level, names, expected) in [
+      ("(max u v)", #[], #["wrapped"]),
+      ("u", #[], #["wrapped", "generated"]),
+      ("w", #[], #["beforeClose"]),
+      ("u", #["generated"], #["generated"]),
+      ("w", #["afterClose"], #[])] do
+    let tactic := s!"exact (by let T := Type {level}; exact id)"
+    let selection := if names.isEmpty then [] else [("names", toJson names)]
+    let args := Json.mkObj (selection ++ [("content", toJson source), ("terminal_tactics", toJson #[tactic])])
+    let .ok result ← (disprove base args none).run
+      | throw <| IO.userError "disproof with a universe in a command macro failed"
+    let messages ← IO.ofExcept (result.getObjValAs? Msgs "lean_messages")
+    let proved ← IO.ofExcept (result.getObjValAs? (Array String) "disproved_theorems")
+    unless messages.errors.isEmpty && proved == expected do
+      throw <| IO.userError s!"unexpected macro disproofs with universe {level}: {result}"
+
+  let customized := r#"import Lean
+open Lean Elab Command
+@[command_elab Lean.Parser.Command.declaration]
+def passthroughDecl : CommandElab := fun stx => elabDeclaration stx
+universe u in
+theorem customized : False := sorry
+theorem outside : False := sorry
+"#
+  let base ← loadStrictHeaders base {} #[customized]
+  let args := Json.mkObj [("content", toJson customized), ("ignore_imports", toJson false),
+    ("terminal_tactics", toJson #["exact (by let T := Type u; exact id)"])]
+  let .ok result ← (disprove base args none).run
+    | throw <| IO.userError "disproof with a custom declaration elaborator failed"
+  let messages ← IO.ofExcept (result.getObjValAs? Msgs "lean_messages")
+  let proved ← IO.ofExcept (result.getObjValAs? (Array String) "disproved_theorems")
+  unless messages.errors.isEmpty && proved == #["customized"] do
+    throw <| IO.userError s!"unexpected disproofs with a custom declaration elaborator: {result}"
 
 def disproofGeneratedDeclarations (env : Environment) : IO Unit := do
   let base : BaseEnv :=

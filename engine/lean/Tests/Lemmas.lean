@@ -657,6 +657,33 @@ def liftingSiteCancellation (env : Environment) : IO Unit := do
   unless retry.map (·.pos) == sites.map (·.pos) do
     throw <| IO.userError "cancellation changed the saved proof sites"
 
+def mutualLemmaSnapshots (env : Environment) : IO Unit := do
+  let base : BaseEnv :=
+    { name := "core", headerText := "import Init", imports := #[{ module := `Init }], env }
+  let names := (List.range 96).toArray.map fun i => s!"claim{i}"
+  for (tool, suffix, copied) in [(have2lemma, "lifted", true), (sorry2lemma, "sorried", false)] do
+    let commands := names.zipIdx.toList.map fun (name, i) =>
+      let type := if i % 2 == 0 then "Nat" else "Bool"
+      let proof := if copied then "rfl" else if i % 2 == 0 then "by sorry" else "(sorry : x = x)"
+      s!"  theorem {name} (x : {type}) : x = x := by\n" ++
+        s!"    have lifted : x = x := {proof}\n    exact lifted\n"
+    let source := "import Init\n-- πrefix\nmutual\n" ++ String.join commands ++ "end\n"
+    let args := Json.mkObj [("content", toJson source), ("include_have_body", toJson copied),
+      ("include_whole_context", toJson false), ("reconstruct_callsite", toJson true)]
+    let .ok result ← (tool base args none).run | throw <| IO.userError "mutual lemma lifting failed"
+    let emitted ← IO.ofExcept (result.getObjValAs? (Array String) "lemma_names")
+    let output ← IO.ofExcept (result.getObjValAs? String "content")
+    unless emitted == names.map (· ++ "." ++ suffix) do
+      throw <| IO.userError s!"mutual lemma order or ownership changed: {emitted}"
+    let replay ← process base {} (if copied then output else output.replace ":= sorry" ":= rfl")
+    if replay.hasErrors then throw <| IO.userError s!"{(← replay.leanMessages).errors}"
+    for (name, lemma) in names.zip emitted do
+      let some proof := (replay.state.env.find? name.toName).bind constValue?
+        | throw <| IO.userError s!"missing replayed theorem {name}"
+      let axioms ← runMetaIn replay.state.env replay.opts (Lean.collectAxioms name.toName)
+      unless proof.getUsedConstants.contains lemma.toName && !axioms.contains ``sorryAx do
+        throw <| IO.userError s!"{name} did not use its complete lifted proof {lemma}"
+
 def liftingCancellationDuringPrinting (env : Environment) : IO Unit := do
   let base : BaseEnv := { name := "core", headerText := "import Init", imports := #[{module := `Init}], env }
   let base ← loadStrictHeaders base {} #["import Lean\n"]
